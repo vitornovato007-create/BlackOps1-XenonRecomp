@@ -16,20 +16,13 @@
 //                Log do KeBugCheckEx / RtlRaiseException.
 //   2026-11-08g: backtrace() do sistema NAO linka em API 29 (so existe a
 //                partir da API 33). Substituido por _Unwind_Backtrace.
-//   2026-11-08h (esta):
-//     - Adicionado stub blr (0x4E800020) em g_blr_stub_addr.
-//     - __imp__XexGetProcedureAddress agora retorna g_blr_stub_addr em
-//       *r5 (em vez de 0) e o status 0xC0000263 continua sendo retornado.
-//       ATENCAO: isso e um experimento sugerido pelo Claude. A analise
-//       anterior (Parte 13 do prompt de continuidade) REFUTOU a hipotese
-//       do stub blr, porque sub_824CEA10 verifica se os ponteiros sao 0
-//       e faz cleanup. Com o stub blr, o jogo vai usar os ponteiros como
-//       se fossem funcoes reais, mas o blr nao faz nada — o jogo pode
-//       seguir com estado invalido e crashar em outro lugar.
-//     - Adicionado log de confirmacao no bo1_LogRaw: as primeiras 20
-//       chamadas aparecem como "[bo1_LogRaw] chamada #N". Se nao aparecer
-//       nenhuma, os hooks NAO estao sendo chamados (problema no patch ou
-//       no link).
+//   2026-11-08h: stub blr (0x4E800020) em g_blr_stub_addr; __imp__
+//                XexGetProcedureAddress retorna g_blr_stub_addr em *r5;
+//                bo1_LogRaw com contador de confirmacao.
+//   2026-11-08i (esta): bo1_LogRaw virou no-op. O vsnprintf do Android
+//                (__vsnprintf_chk, FORTIFY) estava abortando o processo
+//                quando o formato/argumento era invalido. O Trace do
+//                runtime continua funcionando (formato fixo).
 
 #ifdef BO1_HAVE_GENERATED
 
@@ -591,7 +584,7 @@ void* BootThread(void* raw) {
     g_logFile = fopen(args->logPath.c_str(), "w");
     g_logFd   = open(args->logPath.c_str(), O_WRONLY|O_CREAT|O_APPEND, 0644);
 
-    Log("=== BO1 runtime inicial (v08h) ===");
+    Log("=== BO1 runtime inicial (v08i) ===");
     Log("Pasta: %s", args->gameDir.c_str());
     Log("ppc_config.h: PPC_IMAGE_BASE=0x%llX PPC_IMAGE_SIZE=0x%llX",
         (unsigned long long)PPC_IMAGE_BASE, (unsigned long long)PPC_IMAGE_SIZE);
@@ -736,20 +729,11 @@ uint32_t AllocHandle() {
 // bo1_LogRaw(...) dentro das funcoes sub_824D1EE8, sub_825FC8F0,
 // sub_82604428, sub_82603680).
 //
-// Log de confirmacao: as primeiras 20 chamadas aparecem como
-// "[bo1_LogRaw] chamada #N". Se nao aparecer nenhuma, os hooks NAO
-// estao sendo chamados.
+// v08i: bo1_LogRaw virou no-op. O vsnprintf do Android (__vsnprintf_chk,
+// FORTIFY) estava abortando o processo quando o formato/argumento era
+// invalido. O Trace do runtime continua funcionando (formato fixo).
 extern "C" void bo1_LogRaw(const char* fmt, ...) {
-    static std::atomic<int> call_count{0};
-    int n = ++call_count;
-    if (n <= 20) {
-        LogRaw("[bo1_LogRaw] chamada #%d", n);
-    }
-    char text[2048];
-    va_list args; va_start(args, fmt);
-    vsnprintf(text, sizeof(text), fmt, args);
-    va_end(args);
-    LogRaw("%s", text);
+    (void)fmt;
 }
 
 void bo1_import_stub(const char* name, PPCContext& ctx, uint8_t* /*base*/) {
@@ -1000,7 +984,7 @@ Java_com_bo1recomp_NativeRuntime_nativeStart(JNIEnv* env, jclass, jstring gameDi
         return env->NewStringUTF("==== Nao consegui criar a thread do runtime ====");
     }
     pthread_detach(t); pthread_attr_destroy(&attr);
-    return env->NewStringUTF("Runtime iniciado (v08h). Acompanhe o log abaixo.");
+    return env->NewStringUTF("Runtime iniciado (v08i). Acompanhe o log abaixo.");
 }
 
 extern "C" JNIEXPORT jstring JNICALL
