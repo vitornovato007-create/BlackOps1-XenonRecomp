@@ -19,10 +19,19 @@
 //   2026-11-08h: stub blr (0x4E800020) em g_blr_stub_addr; __imp__
 //                XexGetProcedureAddress retorna g_blr_stub_addr em *r5;
 //                bo1_LogRaw com contador de confirmacao.
-//   2026-11-08i (esta): bo1_LogRaw virou no-op. O vsnprintf do Android
+//   2026-11-08i: bo1_LogRaw virou no-op. O vsnprintf do Android
 //                (__vsnprintf_chk, FORTIFY) estava abortando o processo
 //                quando o formato/argumento era invalido. O Trace do
 //                runtime continua funcionando (formato fixo).
+//   2026-11-09 (esta): SegvHandler NAO usa mais LogRaw/vsnprintf.
+//                Todos os logs dentro do handler usam write(2) direto,
+//                com strings fixas e conversao manual de numeros (sem
+//                %d, %llX, etc.). Isso evita que o __fortify_fail do
+//                Android aborte o processo quando o formato/argumento
+//                for invalido (por corrupcao de memoria causada pelo
+//                sinal original). O LogRaw continua existindo para uso
+//                FORA do handler (beat, DumpLastImports chamado de
+//                outros lugares).
 
 #ifdef BO1_HAVE_GENERATED
 
@@ -157,6 +166,71 @@ void LogRaw(const char* fmt, ...) {
     (void)ignored;
 }
 
+// ---- write(2) direto, sem vsnprintf (usado dentro do SegvHandler) ----
+
+inline void WriteRaw(const char* s, size_t n) {
+    if (g_logFd >= 0 && n > 0) {
+        ssize_t ignored = write(g_logFd, s, n);
+        (void)ignored;
+    }
+}
+
+inline void WriteStr(const char* s) {
+    if (!s) return;
+    size_t n = 0;
+    while (s[n]) n++;
+    WriteRaw(s, n);
+}
+
+// Converte uint64_t para hex (sem vsnprintf). Escreve em buf (>=17 bytes)
+// e retorna o numero de caracteres escritos.
+inline int U64ToHex(uint64_t v, char* buf) {
+    static const char hex[] = "0123456789ABCDEF";
+    int n = 0;
+    if (v == 0) { buf[0] = '0'; return 1; }
+    char tmp[16];
+    int t = 0;
+    while (v > 0 && t < 16) {
+        tmp[t++] = hex[v & 0xF];
+        v >>= 4;
+    }
+    while (t > 0) buf[n++] = tmp[--t];
+    return n;
+}
+
+// Converte int para decimal (sem vsnprintf). Escreve em buf (>=12 bytes).
+inline int IToDec(int v, char* buf) {
+    if (v == 0) { buf[0] = '0'; return 1; }
+    int n = 0;
+    if (v < 0) { buf[n++] = '-'; v = -v; }
+    char tmp[12];
+    int t = 0;
+    while (v > 0 && t < 12) {
+        tmp[t++] = '0' + (v % 10);
+        v /= 10;
+    }
+    while (t > 0) buf[n++] = tmp[--t];
+    return n;
+}
+
+// Loga um uint64_t em hex, com prefixo.
+inline void WriteHex(const char* prefix, uint64_t v) {
+    WriteStr(prefix);
+    char buf[20];
+    int n = U64ToHex(v, buf);
+    buf[n++] = '\n';
+    WriteRaw(buf, n);
+}
+
+// Loga um int em decimal, com prefixo.
+inline void WriteDec(const char* prefix, int v) {
+    WriteStr(prefix);
+    char buf[16];
+    int n = IToDec(v, buf);
+    buf[n++] = '\n';
+    WriteRaw(buf, n);
+}
+
 // Registra um import no ring buffer (chamado de Trace)
 void PushLastImport(const char* name, PPCContext& ctx) {
     char buf[256];
@@ -171,7 +245,8 @@ void PushLastImport(const char* name, PPCContext& ctx) {
     if (g_lastImportsCount < kLastImportsCap) g_lastImportsCount++;
 }
 
-// Dump do ring buffer (chamado do SegvHandler)
+// Dump do ring buffer (chamado de FORA do SegvHandler, ex.: Fim do
+// RunGuest). NAO chamar do SegvHandler (usa vsnprintf).
 void DumpLastImports(const char* title) {
     std::lock_guard<std::mutex> lk(g_lastImportsMutex);
     int n = g_lastImportsCount;
@@ -301,7 +376,7 @@ const char* SiCodeName(int signo, int code) {
     }
 }
 
-// ---- handler de sinais ----
+// ---- handler de sinais (v09: sem vsnprintf, so write(2)) ----
 
 void SegvHandler(int signo, siginfo_t* info, void* ucv) {
     t_fault.fault_addr = (uint64_t)(uintptr_t)info->si_addr;
@@ -350,43 +425,59 @@ void SegvHandler(int signo, siginfo_t* info, void* ucv) {
     // Pilha nativa via _Unwind_Backtrace (identifica quem chamou abort())
     t_fault.bt_size = CaptureBacktrace(t_fault.bt, (int)(sizeof(t_fault.bt)/sizeof(t_fault.bt[0])));
 
-    LogRaw("==== SINAL signo=%d (%s) si_code=%d (%s) addr=0x%llX pc=0x%llX lr=0x%llX ====",
-           signo,
-           signo==SIGSEGV?"SIGSEGV":signo==SIGABRT?"SIGABRT":signo==SIGBUS?"SIGBUS":
-           signo==SIGILL?"SIGILL":signo==SIGTRAP?"SIGTRAP":signo==SIGFPE?"SIGFPE":"?",
-           t_fault.si_code, SiCodeName(signo, t_fault.si_code),
-           (unsigned long long)t_fault.fault_addr,
-           (unsigned long long)t_fault.pc,
-           (unsigned long long)t_fault.lr);
+    // ===== v09: log via write(2) direto, sem vsnprintf =====
+    // (para evitar que o __fortify_fail do Android aborte o processo
+    //  quando o formato/argumento for invalido por corrupcao de memoria)
+
+    static const char sep[] = "==== SINAL ====\n";
+    WriteRaw(sep, sizeof(sep) - 1);
+
+    WriteDec("signo=", signo);
+    WriteDec("si_code=", t_fault.si_code);
+    WriteHex("addr=0x", t_fault.fault_addr);
+    WriteHex("pc=0x", t_fault.pc);
+    WriteHex("lr=0x", t_fault.lr);
 
     if (t_fault.so_name[0]) {
-        LogRaw("==== SINAL: so=%s sym=%s pc_so=+0x%llX ====",
-               t_fault.so_name,
-               t_fault.so_sym[0] ? t_fault.so_sym : "(sem simbolo)",
-               (unsigned long long)t_fault.pc_so_offset);
+        WriteStr("so=");
+        WriteStr(t_fault.so_name);
+        WriteStr("\n");
     }
+    if (t_fault.so_sym[0]) {
+        WriteStr("sym=");
+        WriteStr(t_fault.so_sym);
+        WriteStr("\n");
+    }
+    WriteHex("pc_so=+0x", t_fault.pc_so_offset);
 
-    // Pilha nativa (backtrace)
+    // Pilha nativa (backtrace) — sem vsnprintf
     if (t_fault.bt_size > 0) {
-        LogRaw("---- BACKTRACE nativo (%d frames) ----", t_fault.bt_size);
+        WriteStr("---- BACKTRACE nativo ----\n");
         for (int i = 0; i < t_fault.bt_size; i++) {
+            WriteDec("#", i);
+            WriteHex("  0x", (uint64_t)(uintptr_t)t_fault.bt[i]);
             Dl_info bdi{};
-            const char* bname = "?";
-            const char* bsym  = "?";
-            uint64_t boff = 0;
             if (dladdr(t_fault.bt[i], &bdi) && bdi.dli_fbase) {
-                if (bdi.dli_fname) bname = bdi.dli_fname;
-                if (bdi.dli_sname) bsym  = bdi.dli_sname;
-                boff = (uint64_t)(uintptr_t)t_fault.bt[i] - (uint64_t)(uintptr_t)bdi.dli_fbase;
+                if (bdi.dli_fname) {
+                    WriteStr("  ");
+                    WriteStr(bdi.dli_fname);
+                }
+                if (bdi.dli_sname) {
+                    WriteStr("  ");
+                    WriteStr(bdi.dli_sname);
+                }
+                uint64_t boff = (uint64_t)(uintptr_t)t_fault.bt[i] - (uint64_t)(uintptr_t)bdi.dli_fbase;
+                WriteHex("+0x", boff);
+            } else {
+                WriteStr("  (?)");
             }
-            LogRaw("  #%02d 0x%llX  %s  %s+0x%llX",
-                   i, (unsigned long long)(uintptr_t)t_fault.bt[i],
-                   bname, bsym, (unsigned long long)boff);
+            WriteStr("\n");
         }
-        LogRaw("---- fim do backtrace ----");
+        WriteStr("---- fim do backtrace ----\n");
     }
 
-    DumpLastImports("ultimos imports antes do sinal");
+    // NAO chamar DumpLastImports daqui (usa LogRaw -> vsnprintf).
+    // Os ultimos imports ja foram logados pelo Trace ANTES do crash.
 
     if (t_jump) siglongjmp(*t_jump, 1);
     _exit(139);
@@ -533,6 +624,9 @@ void RunGuest(PPCFunc* fn, PPCContext& ctx) {
         }
     } else {
         // Retornou do siglongjmp (sinal capturado)
+        // O SegvHandler ja logou tudo via write(2). Aqui so monta a
+        // string de resumo (via snprintf, que esta FORA do handler, entao
+        // pode usar vsnprintf com seguranca).
         uint64_t fault      = t_fault.fault_addr;
         uint64_t fault_arm  = t_fault.fault_address;
         uint64_t pc         = t_fault.pc;
@@ -584,7 +678,7 @@ void* BootThread(void* raw) {
     g_logFile = fopen(args->logPath.c_str(), "w");
     g_logFd   = open(args->logPath.c_str(), O_WRONLY|O_CREAT|O_APPEND, 0644);
 
-    Log("=== BO1 runtime inicial (v08i) ===");
+    Log("=== BO1 runtime inicial (v09) ===");
     Log("Pasta: %s", args->gameDir.c_str());
     Log("ppc_config.h: PPC_IMAGE_BASE=0x%llX PPC_IMAGE_SIZE=0x%llX",
         (unsigned long long)PPC_IMAGE_BASE, (unsigned long long)PPC_IMAGE_SIZE);
@@ -984,7 +1078,7 @@ Java_com_bo1recomp_NativeRuntime_nativeStart(JNIEnv* env, jclass, jstring gameDi
         return env->NewStringUTF("==== Nao consegui criar a thread do runtime ====");
     }
     pthread_detach(t); pthread_attr_destroy(&attr);
-    return env->NewStringUTF("Runtime iniciado (v08i). Acompanhe o log abaixo.");
+    return env->NewStringUTF("Runtime iniciado (v09). Acompanhe o log abaixo.");
 }
 
 extern "C" JNIEXPORT jstring JNICALL
