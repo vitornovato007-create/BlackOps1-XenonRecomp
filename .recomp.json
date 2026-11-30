@@ -1,0 +1,18 @@
+{
+  "$schema": "https://recomp.fyi/schema/v1.json",
+  "game": "Call of Duty: Black Ops",
+  "system": "Xbox 360",
+  "type": "recomp",
+  "project": "BlackOps1-XenonRecomp",
+  "status": "in-progress",
+  "targets": ["Android"],
+  "toolchain": "XenonRecomp",
+  "approach": "Static recompilation research of the original Xbox 360 executable, with an Android ARM64 target.",
+  "maintainers": [
+    {
+      "name": "vitornovato007-create",
+      "link": "https://github.com/vitornovato007-create"
+    }
+  ],
+  "notes": "This repository is in the infrastructure and executable-analysis phase. It does not yet contain a completed Black Ops recompilation, an installable Android APK, or a playable build. The project requires a legally obtained Xbox 360 default.xex supplied privately; game executables, disc images, and proprietary assets are not included."
+}
