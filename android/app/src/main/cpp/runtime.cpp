@@ -23,7 +23,7 @@
 //                (__vsnprintf_chk, FORTIFY) estava abortando o processo
 //                quando o formato/argumento era invalido. O Trace do
 //                runtime continua funcionando (formato fixo).
-//   2026-11-09 (esta): SegvHandler NAO usa mais LogRaw/vsnprintf.
+//   2026-11-09: SegvHandler NAO usa mais LogRaw/vsnprintf.
 //                Todos os logs dentro do handler usam write(2) direto,
 //                com strings fixas e conversao manual de numeros (sem
 //                %d, %llX, etc.). Isso evita que o __fortify_fail do
@@ -32,13 +32,19 @@
 //                sinal original). O LogRaw continua existindo para uso
 //                FORA do handler (beat, DumpLastImports chamado de
 //                outros lugares).
+//   2026-11-10 (esta): SegvHandler NAO faz mais siglongjmp.
+//                O siglongjmp pulava para o sigsetjmp do RunGuest sem
+//                desfazer o estado do processo (heap, pilha, locks),
+//                causando abort() posterior. Agora o handler apenas
+//                loga via write(2) e deixa o processo morrer com o
+//                sinal original (restaura o handler padrao e re-envia
+//                o sinal). O RunGuest nao usa mais sigsetjmp/siglongjmp.
 
 #ifdef BO1_HAVE_GENERATED
 
 #include <android/log.h>
 #include <jni.h>
 #include <pthread.h>
-#include <setjmp.h>
 #include <signal.h>
 #include <sys/mman.h>
 #include <sys/time.h>
@@ -98,8 +104,6 @@ int g_lastImportsCount = 0;
 
 std::mutex g_callsMutex;
 std::unordered_map<std::string,uint64_t> g_callCounts;
-
-thread_local sigjmp_buf* t_jump = nullptr;
 
 struct FaultInfo {
     uint64_t fault_addr    = 0;
@@ -266,10 +270,6 @@ uint64_t NowMs() {
 }
 
 // ---- backtrace via _Unwind_Backtrace (ABI do compilador) ----
-//
-// O backtrace() do libc so existe a partir da API 33; em API 29 o linker
-// nao encontra o simbolo. _Unwind_Backtrace e parte da ABI do compilador
-// (libgcc/libunwind) e esta sempre disponivel no NDK.
 
 struct BacktraceState {
     void** current;
@@ -376,7 +376,12 @@ const char* SiCodeName(int signo, int code) {
     }
 }
 
-// ---- handler de sinais (v09: sem vsnprintf, so write(2)) ----
+// ---- handler de sinais (v10: sem siglongjmp) ----
+//
+// O siglongjmp foi REMOVIDO. Ele pulava para o sigsetjmp do RunGuest
+// sem desfazer o estado do processo (heap, pilha, locks), causando
+// abort() posterior. Agora o handler apenas loga via write(2) e deixa
+// o processo morrer com o sinal original.
 
 void SegvHandler(int signo, siginfo_t* info, void* ucv) {
     t_fault.fault_addr = (uint64_t)(uintptr_t)info->si_addr;
@@ -425,9 +430,7 @@ void SegvHandler(int signo, siginfo_t* info, void* ucv) {
     // Pilha nativa via _Unwind_Backtrace (identifica quem chamou abort())
     t_fault.bt_size = CaptureBacktrace(t_fault.bt, (int)(sizeof(t_fault.bt)/sizeof(t_fault.bt[0])));
 
-    // ===== v09: log via write(2) direto, sem vsnprintf =====
-    // (para evitar que o __fortify_fail do Android aborte o processo
-    //  quando o formato/argumento for invalido por corrupcao de memoria)
+    // ===== v10: log via write(2) direto, sem vsnprintf =====
 
     static const char sep[] = "==== SINAL ====\n";
     WriteRaw(sep, sizeof(sep) - 1);
@@ -476,11 +479,11 @@ void SegvHandler(int signo, siginfo_t* info, void* ucv) {
         WriteStr("---- fim do backtrace ----\n");
     }
 
-    // NAO chamar DumpLastImports daqui (usa LogRaw -> vsnprintf).
-    // Os ultimos imports ja foram logados pelo Trace ANTES do crash.
-
-    if (t_jump) siglongjmp(*t_jump, 1);
-    _exit(139);
+    // ===== v10: NAO faz siglongjmp. Deixa o processo morrer com o sinal
+    // original (restaura o handler padrao e re-envia o sinal). =====
+    signal(signo, SIG_DFL);
+    raise(signo);
+    _exit(139);  // fallback (nao deve chegar aqui)
 }
 
 void InstallSignalHandler() {
@@ -605,69 +608,22 @@ void InitFunctionTable() {
 }
 
 void RunGuest(PPCFunc* fn, PPCContext& ctx) {
-    sigjmp_buf jump; t_jump = &jump;
-    int jmp_ret = sigsetjmp(jump,1);
-    if (jmp_ret == 0) {
-        try {
-            fn(ctx, g_base);
-            std::lock_guard<std::mutex> lk(g_stateMutex);
-            g_endReason = "a entrada do jogo retornou (normal)"; g_state = 2;
-        } catch (const BootStop& s) {
-            std::lock_guard<std::mutex> lk(g_stateMutex);
-            g_endReason = s.reason; g_state = 2;
-        } catch (const std::exception& e) {
-            std::lock_guard<std::mutex> lk(g_stateMutex);
-            g_endReason = std::string("==== excecao: ")+e.what()+" ===="; g_state = 3;
-        } catch (...) {
-            std::lock_guard<std::mutex> lk(g_stateMutex);
-            g_endReason = "==== excecao desconhecida ===="; g_state = 3;
-        }
-    } else {
-        // Retornou do siglongjmp (sinal capturado)
-        // O SegvHandler ja logou tudo via write(2). Aqui so monta a
-        // string de resumo (via snprintf, que esta FORA do handler, entao
-        // pode usar vsnprintf com seguranca).
-        uint64_t fault      = t_fault.fault_addr;
-        uint64_t fault_arm  = t_fault.fault_address;
-        uint64_t pc         = t_fault.pc;
-        uint64_t pc_off     = t_fault.pc_so_offset;
-
-        const char* so  = t_fault.so_name[0] ? t_fault.so_name : "(desconhecido)";
-        const char* sym = t_fault.so_sym[0]  ? t_fault.so_sym  : "(sem simbolo)";
-
-        const char* region = "FORA de todas as regioes";
-        uint64_t rel = 0;
-        if (fault >= PPC_IMAGE_BASE && fault < kImageGlobalsEnd) {
-            region = "imagem+globais"; rel = fault - PPC_IMAGE_BASE;
-        } else if (fault >= kHeapStart && fault < kHeapEnd) {
-            region = "heap"; rel = fault - kHeapStart;
-        } else if (fault >= kPhysStart && fault < kPhysEnd) {
-            region = "fisica"; rel = fault - kPhysStart;
-        } else if (fault >= 0 && fault < kArenaSize) {
-            region = "arena (outra faixa)"; rel = fault;
-        }
-
-        char text[1400];
-        snprintf(text, sizeof(text),
-            "==== falha: sinal=%d si_code=%d fault_addr=0x%llX fault_address=0x%llX "
-            "regiao=%s(+0x%llX) PC_abs=0x%llX PC_so=+0x%llX so=%s sym=%s "
-            "r1=0x%llX r2=0x%llX r13=0x%llX lr=0x%llX sp=0x%llX "
-            "base_host=0x%llX ultima_funcao='%s' ====",
-            t_fault.signo, t_fault.si_code,
-            (unsigned long long)fault, (unsigned long long)fault_arm,
-            region, (unsigned long long)rel,
-            (unsigned long long)pc, (unsigned long long)pc_off, so, sym,
-            (unsigned long long)t_fault.r1, (unsigned long long)t_fault.r2,
-            (unsigned long long)t_fault.r13, (unsigned long long)t_fault.lr,
-            (unsigned long long)t_fault.sp,
-            (unsigned long long)(uintptr_t)g_base,
-            g_lastImport.c_str());
+    // v10: sem sigsetjmp/siglongjmp. Apenas executa e captura excecoes C++.
+    try {
+        fn(ctx, g_base);
         std::lock_guard<std::mutex> lk(g_stateMutex);
-        g_endReason = text;
-        g_state = 3;
+        g_endReason = "a entrada do jogo retornou (normal)"; g_state = 2;
+    } catch (const BootStop& s) {
+        std::lock_guard<std::mutex> lk(g_stateMutex);
+        g_endReason = s.reason; g_state = 2;
+    } catch (const std::exception& e) {
+        std::lock_guard<std::mutex> lk(g_stateMutex);
+        g_endReason = std::string("==== excecao: ")+e.what()+" ===="; g_state = 3;
+    } catch (...) {
+        std::lock_guard<std::mutex> lk(g_stateMutex);
+        g_endReason = "==== excecao desconhecida ===="; g_state = 3;
     }
     g_finished.store(true);
-    t_jump = nullptr;
 }
 
 struct StartArgs { std::string gameDir; std::string logPath; };
@@ -678,7 +634,7 @@ void* BootThread(void* raw) {
     g_logFile = fopen(args->logPath.c_str(), "w");
     g_logFd   = open(args->logPath.c_str(), O_WRONLY|O_CREAT|O_APPEND, 0644);
 
-    Log("=== BO1 runtime inicial (v09) ===");
+    Log("=== BO1 runtime inicial (v10) ===");
     Log("Pasta: %s", args->gameDir.c_str());
     Log("ppc_config.h: PPC_IMAGE_BASE=0x%llX PPC_IMAGE_SIZE=0x%llX",
         (unsigned long long)PPC_IMAGE_BASE, (unsigned long long)PPC_IMAGE_SIZE);
@@ -819,13 +775,6 @@ uint32_t AllocHandle() {
 
 // --- funcoes do kernel ---
 
-// Wrapper extern "C" para os .cpp gerados (patch_instrument.py injeta
-// bo1_LogRaw(...) dentro das funcoes sub_824D1EE8, sub_825FC8F0,
-// sub_82604428, sub_82603680).
-//
-// v08i: bo1_LogRaw virou no-op. O vsnprintf do Android (__vsnprintf_chk,
-// FORTIFY) estava abortando o processo quando o formato/argumento era
-// invalido. O Trace do runtime continua funcionando (formato fixo).
 extern "C" void bo1_LogRaw(const char* fmt, ...) {
     (void)fmt;
 }
@@ -983,13 +932,10 @@ PPC_FUNC(__imp__XexLoadImage) {
 }
 PPC_FUNC(__imp__XexGetProcedureAddress) {
     Trace("XexGetProcedureAddress",ctx);
-    // Stub blr: em vez de escrever 0 em *r5, escreve o endereco do stub
-    // (que e um "blr" e simplesmente retorna). O status de erro
-    // 0xC0000263 continua sendo retornado em r3.
     if (ctx.r5.u32 != 0) {
         Put32(base, ctx.r5.u32, g_blr_stub_addr);
     }
-    ctx.r3.u64 = 0xC0000263u; // STATUS_PROCEDURE_NOT_FOUND
+    ctx.r3.u64 = 0xC0000263u;
 }
 PPC_FUNC(__imp__XexUnloadImage) {
     Trace("XexUnloadImage",ctx);
@@ -1078,7 +1024,7 @@ Java_com_bo1recomp_NativeRuntime_nativeStart(JNIEnv* env, jclass, jstring gameDi
         return env->NewStringUTF("==== Nao consegui criar a thread do runtime ====");
     }
     pthread_detach(t); pthread_attr_destroy(&attr);
-    return env->NewStringUTF("Runtime iniciado (v09). Acompanhe o log abaixo.");
+    return env->NewStringUTF("Runtime iniciado (v10). Acompanhe o log abaixo.");
 }
 
 extern "C" JNIEXPORT jstring JNICALL
