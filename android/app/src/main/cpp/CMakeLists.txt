@@ -70,6 +70,6 @@ else()
     add_library(bo1runtime SHARED runtime_stub.cpp)
 endif()
 
-target_compile_options(bo1runtime PRIVATE -w -ffunction-sections -fdata-sections)
+target_compile_options(bo1runtime PRIVATE -w -ffunction-sections -fdata-sections -D_FORTIFY_SOURCE=0)
 target_link_libraries(bo1runtime PRIVATE log)
 target_link_options(bo1runtime PRIVATE -Wl,--gc-sections)
