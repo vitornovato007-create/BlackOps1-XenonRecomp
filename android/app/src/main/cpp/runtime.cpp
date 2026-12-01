@@ -39,11 +39,19 @@
 //                loga via write(2) e deixa o processo morrer com o
 //                sinal original (restaura o handler padrao e re-envia
 //                o sinal). O RunGuest nao usa mais sigsetjmp/siglongjmp.
-//   2026-11-11 (esta): logs de diagnostico via write(2) no
-//                TerminateHandler, RunGuest, KeBugCheckEx e
-//                HalReturnToFirmware. Com isso, descobrimos qual
-//                caminho chama o abort() (std::terminate, KeBugCheckEx,
-//                HalReturnToFirmware, ou __fortify_fail/__stack_chk_fail).
+//   2026-11-11: logs de diagnostico via write(2) no TerminateHandler,
+//                RunGuest, KeBugCheckEx e HalReturnToFirmware. Com isso,
+//                descobrimos qual caminho chama o abort() (std::terminate,
+//                KeBugCheckEx, HalReturnToFirmware, ou __fortify_fail).
+//   2026-12-01 (esta): O log agora e persistido no disco antes do crash:
+//                - g_logFd aberto com O_TRUNC|O_SYNC.
+//                - g_logFile com setvbuf(_IONBF) (sem buffer).
+//                - fsync(g_logFd) no Log, LogRaw e WriteRaw.
+//                - -D_FORTIFY_SOURCE=0 no CMakeLists.txt remove o
+//                  __vsnprintf_chk (que pode estar causando o abort).
+//                Com isso, o log fica COMPLETO (com o === Fim ===) e
+//                os logs de diagnostico (TERMINATE, KeBugCheckEx,
+//                RunGuest: inicio, etc.) devem aparecer.
 
 #ifdef BO1_HAVE_GENERATED
 
@@ -157,6 +165,7 @@ void Log(const char* fmt, ...) {
     __android_log_print(ANDROID_LOG_INFO, "BO1", "%s", text);
     std::lock_guard<std::mutex> lk(g_logMutex);
     if (g_logFile) { fputs(text, g_logFile); fputc('\n', g_logFile); fflush(g_logFile); }
+    if (g_logFd >= 0) fsync(g_logFd);
 }
 
 void LogRaw(const char* fmt, ...) {
@@ -173,6 +182,7 @@ void LogRaw(const char* fmt, ...) {
     line[total + 1] = 0;
     ssize_t ignored = write(g_logFd, line, total + 1);
     (void)ignored;
+    fsync(g_logFd);
 }
 
 // ---- write(2) direto, sem vsnprintf (usado dentro do SegvHandler) ----
@@ -181,6 +191,7 @@ inline void WriteRaw(const char* s, size_t n) {
     if (g_logFd >= 0 && n > 0) {
         ssize_t ignored = write(g_logFd, s, n);
         (void)ignored;
+        fsync(g_logFd);
     }
 }
 
@@ -381,7 +392,7 @@ const char* SiCodeName(int signo, int code) {
     }
 }
 
-// ---- handler de sinais (v11: sem siglongjmp) ----
+// ---- handler de sinais (v12: sem siglongjmp) ----
 
 void SegvHandler(int signo, siginfo_t* info, void* ucv) {
     t_fault.fault_addr = (uint64_t)(uintptr_t)info->si_addr;
@@ -475,7 +486,7 @@ void SegvHandler(int signo, siginfo_t* info, void* ucv) {
         WriteStr("---- fim do backtrace ----\n");
     }
 
-    // v10/v11: NAO faz siglongjmp. Deixa o processo morrer com o sinal
+    // v10/v11/v12: NAO faz siglongjmp. Deixa o processo morrer com o sinal
     // original (restaura o handler padrao e re-envia o sinal).
     signal(signo, SIG_DFL);
     raise(signo);
@@ -510,7 +521,6 @@ void TerminateHandler() {
         "==== TERMINATE (write direto) ====\n";
     WriteRaw(msg, sizeof(msg) - 1);
 
-    // Tenta logar a excecao ativa (mas sem vsnprintf)
     try {
         std::exception_ptr ep = std::current_exception();
         if (ep) {
@@ -612,7 +622,6 @@ void InitFunctionTable() {
 }
 
 void RunGuest(PPCFunc* fn, PPCContext& ctx) {
-    // v11: logs de diagnostico via write(2)
     {
         static const char start[] = "=== RunGuest: inicio ===\n";
         WriteRaw(start, sizeof(start) - 1);
@@ -648,10 +657,13 @@ struct StartArgs { std::string gameDir; std::string logPath; };
 void* BootThread(void* raw) {
     std::unique_ptr<StartArgs> args((StartArgs*)raw);
 
+    // v12: O_SYNC + setvbuf + fsync garantem que o log seja persistido
+    // no disco antes do processo morrer (mesmo se abortar).
     g_logFile = fopen(args->logPath.c_str(), "w");
-    g_logFd   = open(args->logPath.c_str(), O_WRONLY|O_CREAT|O_APPEND, 0644);
+    if (g_logFile) setvbuf(g_logFile, nullptr, _IONBF, 0);
+    g_logFd   = open(args->logPath.c_str(), O_WRONLY|O_CREAT|O_TRUNC|O_SYNC, 0644);
 
-    Log("=== BO1 runtime inicial (v11) ===");
+    Log("=== BO1 runtime inicial (v12) ===");
     Log("Pasta: %s", args->gameDir.c_str());
     Log("ppc_config.h: PPC_IMAGE_BASE=0x%llX PPC_IMAGE_SIZE=0x%llX",
         (unsigned long long)PPC_IMAGE_BASE, (unsigned long long)PPC_IMAGE_SIZE);
@@ -927,7 +939,6 @@ PPC_FUNC(__imp__NtCreateFile) {
 
 PPC_FUNC(__imp__DbgPrint)             { Trace("DbgPrint",ctx); Log("[DbgPrint] %s",GetCStr(base,ctx.r3.u32).c_str()); ctx.r3.u64=0; }
 
-// v11: logs de diagnostico via write(2) antes de throw
 PPC_FUNC(__imp__HalReturnToFirmware) {
     Trace("HalReturnToFirmware",ctx);
     static const char msg[] = "=== HalReturnToFirmware chamado ===\n";
@@ -944,7 +955,6 @@ PPC_FUNC(__imp__KeBugCheckEx) {
     Trace("KeBugCheckEx",ctx);
     static const char msg[] = "=== KeBugCheckEx chamado ===\n";
     WriteRaw(msg, sizeof(msg) - 1);
-    // Loga os argumentos via write(2) (hex manual)
     WriteHex("  r3=0x", ctx.r3.u32);
     WriteHex("  r4=0x", ctx.r4.u32);
     WriteHex("  r5=0x", ctx.r5.u32);
@@ -1056,7 +1066,7 @@ Java_com_bo1recomp_NativeRuntime_nativeStart(JNIEnv* env, jclass, jstring gameDi
         return env->NewStringUTF("==== Nao consegui criar a thread do runtime ====");
     }
     pthread_detach(t); pthread_attr_destroy(&attr);
-    return env->NewStringUTF("Runtime iniciado (v11). Acompanhe o log abaixo.");
+    return env->NewStringUTF("Runtime iniciado (v12). Acompanhe o log abaixo.");
 }
 
 extern "C" JNIEXPORT jstring JNICALL
