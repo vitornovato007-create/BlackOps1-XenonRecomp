@@ -32,13 +32,18 @@
 //                sinal original). O LogRaw continua existindo para uso
 //                FORA do handler (beat, DumpLastImports chamado de
 //                outros lugares).
-//   2026-11-10 (esta): SegvHandler NAO faz mais siglongjmp.
+//   2026-11-10: SegvHandler NAO faz mais siglongjmp.
 //                O siglongjmp pulava para o sigsetjmp do RunGuest sem
 //                desfazer o estado do processo (heap, pilha, locks),
 //                causando abort() posterior. Agora o handler apenas
 //                loga via write(2) e deixa o processo morrer com o
 //                sinal original (restaura o handler padrao e re-envia
 //                o sinal). O RunGuest nao usa mais sigsetjmp/siglongjmp.
+//   2026-11-11 (esta): logs de diagnostico via write(2) no
+//                TerminateHandler, RunGuest, KeBugCheckEx e
+//                HalReturnToFirmware. Com isso, descobrimos qual
+//                caminho chama o abort() (std::terminate, KeBugCheckEx,
+//                HalReturnToFirmware, ou __fortify_fail/__stack_chk_fail).
 
 #ifdef BO1_HAVE_GENERATED
 
@@ -376,12 +381,7 @@ const char* SiCodeName(int signo, int code) {
     }
 }
 
-// ---- handler de sinais (v10: sem siglongjmp) ----
-//
-// O siglongjmp foi REMOVIDO. Ele pulava para o sigsetjmp do RunGuest
-// sem desfazer o estado do processo (heap, pilha, locks), causando
-// abort() posterior. Agora o handler apenas loga via write(2) e deixa
-// o processo morrer com o sinal original.
+// ---- handler de sinais (v11: sem siglongjmp) ----
 
 void SegvHandler(int signo, siginfo_t* info, void* ucv) {
     t_fault.fault_addr = (uint64_t)(uintptr_t)info->si_addr;
@@ -427,10 +427,7 @@ void SegvHandler(int signo, siginfo_t* info, void* ucv) {
         }
     }
 
-    // Pilha nativa via _Unwind_Backtrace (identifica quem chamou abort())
     t_fault.bt_size = CaptureBacktrace(t_fault.bt, (int)(sizeof(t_fault.bt)/sizeof(t_fault.bt[0])));
-
-    // ===== v10: log via write(2) direto, sem vsnprintf =====
 
     static const char sep[] = "==== SINAL ====\n";
     WriteRaw(sep, sizeof(sep) - 1);
@@ -453,7 +450,6 @@ void SegvHandler(int signo, siginfo_t* info, void* ucv) {
     }
     WriteHex("pc_so=+0x", t_fault.pc_so_offset);
 
-    // Pilha nativa (backtrace) — sem vsnprintf
     if (t_fault.bt_size > 0) {
         WriteStr("---- BACKTRACE nativo ----\n");
         for (int i = 0; i < t_fault.bt_size; i++) {
@@ -479,11 +475,11 @@ void SegvHandler(int signo, siginfo_t* info, void* ucv) {
         WriteStr("---- fim do backtrace ----\n");
     }
 
-    // ===== v10: NAO faz siglongjmp. Deixa o processo morrer com o sinal
-    // original (restaura o handler padrao e re-envia o sinal). =====
+    // v10/v11: NAO faz siglongjmp. Deixa o processo morrer com o sinal
+    // original (restaura o handler padrao e re-envia o sinal).
     signal(signo, SIG_DFL);
     raise(signo);
-    _exit(139);  // fallback (nao deve chegar aqui)
+    _exit(139);
 }
 
 void InstallSignalHandler() {
@@ -507,32 +503,40 @@ void InstallSignalHandler() {
     Log("Sinais instalados: SIGSEGV SIGBUS SIGILL SIGABRT SIGTRAP SIGFPE");
 }
 
-// ---- handler de terminate ----
+// ---- handler de terminate (v11: write(2) direto) ----
 
 void TerminateHandler() {
-    std::string msg = "(sem excecao ativa)";
+    static const char msg[] =
+        "==== TERMINATE (write direto) ====\n";
+    WriteRaw(msg, sizeof(msg) - 1);
+
+    // Tenta logar a excecao ativa (mas sem vsnprintf)
     try {
         std::exception_ptr ep = std::current_exception();
         if (ep) {
             try {
                 std::rethrow_exception(ep);
-            } catch (const std::exception& e) {
-                msg = e.what();
             } catch (const BootStop& b) {
-                msg = "BootStop: " + b.reason;
+                WriteStr("  BootStop: ");
+                WriteStr(b.reason.c_str());
+                WriteStr("\n");
+            } catch (const std::exception& e) {
+                WriteStr("  exception: ");
+                WriteStr(e.what());
+                WriteStr("\n");
             } catch (...) {
-                msg = "(excecao desconhecida)";
+                WriteStr("  (excecao desconhecida)\n");
             }
         }
     } catch (...) {}
 
-    LogRaw("==== TERMINATE: %s ====", msg.c_str());
-    LogRaw("==== TERMINATE: chamando abort() (o processo vai morrer) ====");
+    WriteStr("==== TERMINATE: chamando abort() ====\n");
     std::abort();
 }
 
 void NewHandler() {
-    LogRaw("==== NEW HANDLER: bad_alloc nao tratado ====");
+    static const char msg[] = "==== NEW HANDLER (write direto) ====\n";
+    WriteRaw(msg, sizeof(msg) - 1);
     std::abort();
 }
 
@@ -608,18 +612,31 @@ void InitFunctionTable() {
 }
 
 void RunGuest(PPCFunc* fn, PPCContext& ctx) {
-    // v10: sem sigsetjmp/siglongjmp. Apenas executa e captura excecoes C++.
+    // v11: logs de diagnostico via write(2)
+    {
+        static const char start[] = "=== RunGuest: inicio ===\n";
+        WriteRaw(start, sizeof(start) - 1);
+    }
+
     try {
         fn(ctx, g_base);
+        static const char end[] = "=== RunGuest: fim normal ===\n";
+        WriteRaw(end, sizeof(end) - 1);
         std::lock_guard<std::mutex> lk(g_stateMutex);
         g_endReason = "a entrada do jogo retornou (normal)"; g_state = 2;
     } catch (const BootStop& s) {
+        static const char ex[] = "=== RunGuest: BootStop capturado ===\n";
+        WriteRaw(ex, sizeof(ex) - 1);
         std::lock_guard<std::mutex> lk(g_stateMutex);
         g_endReason = s.reason; g_state = 2;
     } catch (const std::exception& e) {
+        static const char ex[] = "=== RunGuest: std::exception capturada ===\n";
+        WriteRaw(ex, sizeof(ex) - 1);
         std::lock_guard<std::mutex> lk(g_stateMutex);
         g_endReason = std::string("==== excecao: ")+e.what()+" ===="; g_state = 3;
     } catch (...) {
+        static const char ex[] = "=== RunGuest: excecao desconhecida capturada ===\n";
+        WriteRaw(ex, sizeof(ex) - 1);
         std::lock_guard<std::mutex> lk(g_stateMutex);
         g_endReason = "==== excecao desconhecida ===="; g_state = 3;
     }
@@ -634,7 +651,7 @@ void* BootThread(void* raw) {
     g_logFile = fopen(args->logPath.c_str(), "w");
     g_logFd   = open(args->logPath.c_str(), O_WRONLY|O_CREAT|O_APPEND, 0644);
 
-    Log("=== BO1 runtime inicial (v10) ===");
+    Log("=== BO1 runtime inicial (v11) ===");
     Log("Pasta: %s", args->gameDir.c_str());
     Log("ppc_config.h: PPC_IMAGE_BASE=0x%llX PPC_IMAGE_SIZE=0x%llX",
         (unsigned long long)PPC_IMAGE_BASE, (unsigned long long)PPC_IMAGE_SIZE);
@@ -662,8 +679,6 @@ void* BootThread(void* raw) {
         return nullptr;
     }
 
-    // Stub blr: aloca 1 pagina no heap, escreve "blr" (0x4E800020) no inicio.
-    // Usado por __imp__XexGetProcedureAddress quando o ordinal nao existe.
     g_blr_stub_addr = BumpAlloc(g_heap, 0x1000, 0x1000);
     if (g_blr_stub_addr) {
         uint32_t blr = __builtin_bswap32(0x4E800020u);
@@ -911,12 +926,29 @@ PPC_FUNC(__imp__NtCreateFile) {
 }
 
 PPC_FUNC(__imp__DbgPrint)             { Trace("DbgPrint",ctx); Log("[DbgPrint] %s",GetCStr(base,ctx.r3.u32).c_str()); ctx.r3.u64=0; }
-PPC_FUNC(__imp__HalReturnToFirmware)  { Trace("HalReturnToFirmware",ctx);  throw BootStop{"==== o jogo chamou HalReturnToFirmware ===="}; }
-PPC_FUNC(__imp__KeBugCheck)           { Trace("KeBugCheck",ctx);           throw BootStop{"==== o jogo chamou KeBugCheck ===="}; }
-PPC_FUNC(__imp__KeBugCheckEx)         {
+
+// v11: logs de diagnostico via write(2) antes de throw
+PPC_FUNC(__imp__HalReturnToFirmware) {
+    Trace("HalReturnToFirmware",ctx);
+    static const char msg[] = "=== HalReturnToFirmware chamado ===\n";
+    WriteRaw(msg, sizeof(msg) - 1);
+    throw BootStop{"==== o jogo chamou HalReturnToFirmware ===="};
+}
+PPC_FUNC(__imp__KeBugCheck) {
+    Trace("KeBugCheck",ctx);
+    static const char msg[] = "=== KeBugCheck chamado ===\n";
+    WriteRaw(msg, sizeof(msg) - 1);
+    throw BootStop{"==== o jogo chamou KeBugCheck ===="};
+}
+PPC_FUNC(__imp__KeBugCheckEx) {
     Trace("KeBugCheckEx",ctx);
-    LogRaw("==== KeBugCheckEx: r3=0x%X r4=0x%X r5=0x%X r6=0x%X ====",
-           ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32);
+    static const char msg[] = "=== KeBugCheckEx chamado ===\n";
+    WriteRaw(msg, sizeof(msg) - 1);
+    // Loga os argumentos via write(2) (hex manual)
+    WriteHex("  r3=0x", ctx.r3.u32);
+    WriteHex("  r4=0x", ctx.r4.u32);
+    WriteHex("  r5=0x", ctx.r5.u32);
+    WriteHex("  r6=0x", ctx.r6.u32);
     throw BootStop{"==== o jogo chamou KeBugCheckEx ===="};
 }
 
@@ -1024,7 +1056,7 @@ Java_com_bo1recomp_NativeRuntime_nativeStart(JNIEnv* env, jclass, jstring gameDi
         return env->NewStringUTF("==== Nao consegui criar a thread do runtime ====");
     }
     pthread_detach(t); pthread_attr_destroy(&attr);
-    return env->NewStringUTF("Runtime iniciado (v10). Acompanhe o log abaixo.");
+    return env->NewStringUTF("Runtime iniciado (v11). Acompanhe o log abaixo.");
 }
 
 extern "C" JNIEXPORT jstring JNICALL
