@@ -24,34 +24,11 @@
 //                quando o formato/argumento era invalido. O Trace do
 //                runtime continua funcionando (formato fixo).
 //   2026-11-09: SegvHandler NAO usa mais LogRaw/vsnprintf.
-//                Todos os logs dentro do handler usam write(2) direto,
-//                com strings fixas e conversao manual de numeros (sem
-//                %d, %llX, etc.). Isso evita que o __fortify_fail do
-//                Android aborte o processo quando o formato/argumento
-//                for invalido (por corrupcao de memoria causada pelo
-//                sinal original). O LogRaw continua existindo para uso
-//                FORA do handler (beat, DumpLastImports chamado de
-//                outros lugares).
 //   2026-11-10: SegvHandler NAO faz mais siglongjmp.
-//                O siglongjmp pulava para o sigsetjmp do RunGuest sem
-//                desfazer o estado do processo (heap, pilha, locks),
-//                causando abort() posterior. Agora o handler apenas
-//                loga via write(2) e deixa o processo morrer com o
-//                sinal original (restaura o handler padrao e re-envia
-//                o sinal). O RunGuest nao usa mais sigsetjmp/siglongjmp.
-//   2026-11-11: logs de diagnostico via write(2) no TerminateHandler,
-//                RunGuest, KeBugCheckEx e HalReturnToFirmware. Com isso,
-//                descobrimos qual caminho chama o abort() (std::terminate,
-//                KeBugCheckEx, HalReturnToFirmware, ou __fortify_fail).
-//   2026-12-01 (esta): O log agora e persistido no disco antes do crash:
-//                - g_logFd aberto com O_TRUNC|O_SYNC.
-//                - g_logFile com setvbuf(_IONBF) (sem buffer).
-//                - fsync(g_logFd) no Log, LogRaw e WriteRaw.
-//                - -D_FORTIFY_SOURCE=0 no CMakeLists.txt remove o
-//                  __vsnprintf_chk (que pode estar causando o abort).
-//                Com isso, o log fica COMPLETO (com o === Fim ===) e
-//                os logs de diagnostico (TERMINATE, KeBugCheckEx,
-//                RunGuest: inicio, etc.) devem aparecer.
+//   2026-11-11: logs de diagnostico via write(2).
+//   2026-12-01: O_SYNC + fsync + setvbuf + -D_FORTIFY_SOURCE=0.
+//   2026-12-01b: NtCreateFile retorna sucesso para .cfg; NtReadFile e
+//                NtClose adicionados.
 
 #ifdef BO1_HAVE_GENERATED
 
@@ -108,7 +85,6 @@ std::mutex g_stateMutex;
 std::string g_lastImport;
 std::string g_endReason;
 
-// Ring buffer dos ultimos imports (para o log de abort)
 constexpr int kLastImportsCap = 32;
 std::mutex g_lastImportsMutex;
 std::string g_lastImports[kLastImportsCap];
@@ -153,11 +129,7 @@ std::mutex g_memMutex;
 Bump g_heap{kHeapStart, kHeapEnd};
 Bump g_phys{kPhysStart, kPhysEnd};
 
-// Stub blr: usado por __imp__XexGetProcedureAddress quando o ordinal
-// nao existe. 0x4E800020 = "blr" (branch to link register).
 uint32_t g_blr_stub_addr = 0;
-
-// ---- logging ----
 
 void Log(const char* fmt, ...) {
     char text[2048];
@@ -185,8 +157,6 @@ void LogRaw(const char* fmt, ...) {
     fsync(g_logFd);
 }
 
-// ---- write(2) direto, sem vsnprintf (usado dentro do SegvHandler) ----
-
 inline void WriteRaw(const char* s, size_t n) {
     if (g_logFd >= 0 && n > 0) {
         ssize_t ignored = write(g_logFd, s, n);
@@ -202,56 +172,39 @@ inline void WriteStr(const char* s) {
     WriteRaw(s, n);
 }
 
-// Converte uint64_t para hex (sem vsnprintf). Escreve em buf (>=17 bytes)
-// e retorna o numero de caracteres escritos.
 inline int U64ToHex(uint64_t v, char* buf) {
     static const char hex[] = "0123456789ABCDEF";
     int n = 0;
     if (v == 0) { buf[0] = '0'; return 1; }
     char tmp[16];
     int t = 0;
-    while (v > 0 && t < 16) {
-        tmp[t++] = hex[v & 0xF];
-        v >>= 4;
-    }
+    while (v > 0 && t < 16) { tmp[t++] = hex[v & 0xF]; v >>= 4; }
     while (t > 0) buf[n++] = tmp[--t];
     return n;
 }
 
-// Converte int para decimal (sem vsnprintf). Escreve em buf (>=12 bytes).
 inline int IToDec(int v, char* buf) {
     if (v == 0) { buf[0] = '0'; return 1; }
     int n = 0;
     if (v < 0) { buf[n++] = '-'; v = -v; }
-    char tmp[12];
-    int t = 0;
-    while (v > 0 && t < 12) {
-        tmp[t++] = '0' + (v % 10);
-        v /= 10;
-    }
+    char tmp[12]; int t = 0;
+    while (v > 0 && t < 12) { tmp[t++] = '0' + (v % 10); v /= 10; }
     while (t > 0) buf[n++] = tmp[--t];
     return n;
 }
 
-// Loga um uint64_t em hex, com prefixo.
 inline void WriteHex(const char* prefix, uint64_t v) {
     WriteStr(prefix);
-    char buf[20];
-    int n = U64ToHex(v, buf);
-    buf[n++] = '\n';
+    char buf[20]; int n = U64ToHex(v, buf); buf[n++] = '\n';
     WriteRaw(buf, n);
 }
 
-// Loga um int em decimal, com prefixo.
 inline void WriteDec(const char* prefix, int v) {
     WriteStr(prefix);
-    char buf[16];
-    int n = IToDec(v, buf);
-    buf[n++] = '\n';
+    char buf[16]; int n = IToDec(v, buf); buf[n++] = '\n';
     WriteRaw(buf, n);
 }
 
-// Registra um import no ring buffer (chamado de Trace)
 void PushLastImport(const char* name, PPCContext& ctx) {
     char buf[256];
     snprintf(buf, sizeof(buf), "%s r3=0x%llX r4=0x%llX lr=0x%llX",
@@ -265,8 +218,6 @@ void PushLastImport(const char* name, PPCContext& ctx) {
     if (g_lastImportsCount < kLastImportsCap) g_lastImportsCount++;
 }
 
-// Dump do ring buffer (chamado de FORA do SegvHandler, ex.: Fim do
-// RunGuest). NAO chamar do SegvHandler (usa vsnprintf).
 void DumpLastImports(const char* title) {
     std::lock_guard<std::mutex> lk(g_lastImportsMutex);
     int n = g_lastImportsCount;
@@ -285,20 +236,13 @@ uint64_t NowMs() {
     return (uint64_t)ts.tv_sec * 1000ull + (uint64_t)ts.tv_nsec / 1000000ull;
 }
 
-// ---- backtrace via _Unwind_Backtrace (ABI do compilador) ----
-
-struct BacktraceState {
-    void** current;
-    void** end;
-};
+struct BacktraceState { void** current; void** end; };
 
 static _Unwind_Reason_Code UnwindCallback(struct _Unwind_Context* context, void* arg) {
     BacktraceState* state = static_cast<BacktraceState*>(arg);
     uintptr_t pc = _Unwind_GetIP(context);
     if (pc) {
-        if (state->current == state->end) {
-            return _URC_END_OF_STACK;
-        }
+        if (state->current == state->end) return _URC_END_OF_STACK;
         *state->current++ = reinterpret_cast<void*>(pc);
     }
     return _URC_NO_REASON;
@@ -309,8 +253,6 @@ static int CaptureBacktrace(void** buffer, int max) {
     _Unwind_Backtrace(UnwindCallback, &state);
     return static_cast<int>(state.current - buffer);
 }
-
-// ---- helpers ----
 
 uint32_t Get32(const uint8_t* b, uint32_t a) { uint32_t v; memcpy(&v,b+a,4); return __builtin_bswap32(v); }
 uint16_t Get16(const uint8_t* b, uint32_t a) { uint16_t v; memcpy(&v,b+a,2); return __builtin_bswap16(v); }
@@ -340,18 +282,13 @@ bool Commit(uint64_t guest, uint64_t size, const char* what) {
     uint64_t len   = end - start;
     int rc = mprotect(g_base + start, len, PROT_READ|PROT_WRITE);
     if (rc != 0) {
-        Log("==== ERRO MapRegions: mprotect(%s) FALHOU: guest=0x%llX-0x%llX (%llu MB) errno=%d (%s) ====",
-            what,
-            (unsigned long long)start, (unsigned long long)end,
-            (unsigned long long)(len >> 20), errno, strerror(errno));
+        Log("==== ERRO MapRegions: mprotect(%s) FALHOU: guest=0x%llX-0x%llX errno=%d (%s) ====",
+            what, (unsigned long long)start, (unsigned long long)end, errno, strerror(errno));
         return false;
     }
-    Log("MapRegions: %s guest=0x%llX-0x%llX (%llu MB) host=0x%llX-0x%llX OK",
-        what,
-        (unsigned long long)start, (unsigned long long)end,
-        (unsigned long long)(len >> 20),
-        (unsigned long long)(uintptr_t)(g_base + start),
-        (unsigned long long)(uintptr_t)(g_base + end));
+    Log("MapRegions: %s guest=0x%llX-0x%llX (%llu MB) OK",
+        what, (unsigned long long)start, (unsigned long long)end,
+        (unsigned long long)(len >> 20));
     return true;
 }
 
@@ -365,34 +302,11 @@ void Trace(const char* name, PPCContext& ctx) {
     PushLastImport(name, ctx);
     if ((count<=3||count==100||count==10000||count==1000000) && total<4000)
         Log("[import] %s #%llu r3=0x%llX r4=0x%llX lr=0x%llX",
-            name,
-            (unsigned long long)count,
-            (unsigned long long)ctx.r3.u64,
-            (unsigned long long)ctx.r4.u64,
+            name, (unsigned long long)count,
+            (unsigned long long)ctx.r3.u64, (unsigned long long)ctx.r4.u64,
             (unsigned long long)ctx.lr);
-    if (count > 20000000ull) throw BootStop{std::string("==== importacao em laco: ")+name+" ===="};
+    if (count > 20000000ull) throw BootStop{std::string("importacao em laco: ")+name};
 }
-
-// ---- traducao de si_code ----
-
-const char* SiCodeName(int signo, int code) {
-    switch (code) {
-        case 0: return "SI_USER";
-        case -1: return "SI_TKILL";
-        case -2: return "SI_QUEUE";
-        case -3: return "SI_TIMER";
-        case -4: return "SI_MESGQ";
-        case -5: return "SI_ASYNCIO";
-        case -6: return "SI_TKILL";
-        case 1: return "SEGV_MAPERR";
-        case 2: return "SEGV_ACCERR";
-        case 3: return "SEGV_BNDERR";
-        case 4: return "SEGV_PKUERR";
-        default: return "?";
-    }
-}
-
-// ---- handler de sinais (v12: sem siglongjmp) ----
 
 void SegvHandler(int signo, siginfo_t* info, void* ucv) {
     t_fault.fault_addr = (uint64_t)(uintptr_t)info->si_addr;
@@ -413,14 +327,11 @@ void SegvHandler(int signo, siginfo_t* info, void* ucv) {
     t_fault.pc  = (uint64_t)uc->uc_mcontext.gregs[REG_RIP];
     t_fault.sp  = (uint64_t)uc->uc_mcontext.gregs[REG_RSP];
     t_fault.r1  = (uint64_t)uc->uc_mcontext.gregs[REG_RSP];
-    t_fault.r2  = 0;
-    t_fault.r13 = 0;
-    t_fault.lr  = 0;
+    t_fault.r2  = 0; t_fault.r13 = 0; t_fault.lr  = 0;
 #endif
 
-    if (t_fault.fault_addr == 0 && t_fault.fault_address != 0) {
+    if (t_fault.fault_addr == 0 && t_fault.fault_address != 0)
         t_fault.fault_addr = t_fault.fault_address;
-    }
 
     t_fault.pc_so_offset = 0;
     t_fault.so_name[0] = 0;
@@ -428,37 +339,21 @@ void SegvHandler(int signo, siginfo_t* info, void* ucv) {
     Dl_info di{};
     if (dladdr((void*)(uintptr_t)t_fault.pc, &di) && di.dli_fbase) {
         t_fault.pc_so_offset = t_fault.pc - (uint64_t)(uintptr_t)di.dli_fbase;
-        if (di.dli_fname) {
-            strncpy(t_fault.so_name, di.dli_fname, sizeof(t_fault.so_name)-1);
-            t_fault.so_name[sizeof(t_fault.so_name)-1] = 0;
-        }
-        if (di.dli_sname) {
-            strncpy(t_fault.so_sym, di.dli_sname, sizeof(t_fault.so_sym)-1);
-            t_fault.so_sym[sizeof(t_fault.so_sym)-1] = 0;
-        }
+        if (di.dli_fname) { strncpy(t_fault.so_name, di.dli_fname, sizeof(t_fault.so_name)-1); }
+        if (di.dli_sname) { strncpy(t_fault.so_sym,  di.dli_sname, sizeof(t_fault.so_sym)-1);  }
     }
 
     t_fault.bt_size = CaptureBacktrace(t_fault.bt, (int)(sizeof(t_fault.bt)/sizeof(t_fault.bt[0])));
 
     static const char sep[] = "==== SINAL ====\n";
     WriteRaw(sep, sizeof(sep) - 1);
-
     WriteDec("signo=", signo);
     WriteDec("si_code=", t_fault.si_code);
     WriteHex("addr=0x", t_fault.fault_addr);
     WriteHex("pc=0x", t_fault.pc);
     WriteHex("lr=0x", t_fault.lr);
-
-    if (t_fault.so_name[0]) {
-        WriteStr("so=");
-        WriteStr(t_fault.so_name);
-        WriteStr("\n");
-    }
-    if (t_fault.so_sym[0]) {
-        WriteStr("sym=");
-        WriteStr(t_fault.so_sym);
-        WriteStr("\n");
-    }
+    if (t_fault.so_name[0]) { WriteStr("so="); WriteStr(t_fault.so_name); WriteStr("\n"); }
+    if (t_fault.so_sym[0])  { WriteStr("sym="); WriteStr(t_fault.so_sym); WriteStr("\n"); }
     WriteHex("pc_so=+0x", t_fault.pc_so_offset);
 
     if (t_fault.bt_size > 0) {
@@ -468,26 +363,15 @@ void SegvHandler(int signo, siginfo_t* info, void* ucv) {
             WriteHex("  0x", (uint64_t)(uintptr_t)t_fault.bt[i]);
             Dl_info bdi{};
             if (dladdr(t_fault.bt[i], &bdi) && bdi.dli_fbase) {
-                if (bdi.dli_fname) {
-                    WriteStr("  ");
-                    WriteStr(bdi.dli_fname);
-                }
-                if (bdi.dli_sname) {
-                    WriteStr("  ");
-                    WriteStr(bdi.dli_sname);
-                }
-                uint64_t boff = (uint64_t)(uintptr_t)t_fault.bt[i] - (uint64_t)(uintptr_t)bdi.dli_fbase;
-                WriteHex("+0x", boff);
-            } else {
-                WriteStr("  (?)");
-            }
+                if (bdi.dli_fname) { WriteStr("  "); WriteStr(bdi.dli_fname); }
+                if (bdi.dli_sname) { WriteStr("  "); WriteStr(bdi.dli_sname); }
+                WriteHex("+0x", (uint64_t)(uintptr_t)t_fault.bt[i] - (uint64_t)(uintptr_t)bdi.dli_fbase);
+            } else { WriteStr("  (?)"); }
             WriteStr("\n");
         }
         WriteStr("---- fim do backtrace ----\n");
     }
 
-    // v10/v11/v12: NAO faz siglongjmp. Deixa o processo morrer com o sinal
-    // original (restaura o handler padrao e re-envia o sinal).
     signal(signo, SIG_DFL);
     raise(signo);
     _exit(139);
@@ -498,48 +382,24 @@ void InstallSignalHandler() {
     sa.sa_sigaction = SegvHandler;
     sa.sa_flags = SA_SIGINFO|SA_NODEFER|SA_RESTART;
     sigemptyset(&sa.sa_mask);
-    sigaddset(&sa.sa_mask, SIGSEGV);
-    sigaddset(&sa.sa_mask, SIGBUS);
-    sigaddset(&sa.sa_mask, SIGILL);
-    sigaddset(&sa.sa_mask, SIGABRT);
-    sigaddset(&sa.sa_mask, SIGTRAP);
-    sigaddset(&sa.sa_mask, SIGFPE);
-
-    sigaction(SIGSEGV,&sa,nullptr);
-    sigaction(SIGBUS, &sa,nullptr);
-    sigaction(SIGILL, &sa,nullptr);
-    sigaction(SIGABRT,&sa,nullptr);
-    sigaction(SIGTRAP,&sa,nullptr);
-    sigaction(SIGFPE, &sa,nullptr);
+    sigaction(SIGSEGV,&sa,nullptr); sigaction(SIGBUS, &sa,nullptr);
+    sigaction(SIGILL, &sa,nullptr); sigaction(SIGABRT,&sa,nullptr);
+    sigaction(SIGTRAP,&sa,nullptr); sigaction(SIGFPE, &sa,nullptr);
     Log("Sinais instalados: SIGSEGV SIGBUS SIGILL SIGABRT SIGTRAP SIGFPE");
 }
 
-// ---- handler de terminate (v11: write(2) direto) ----
-
 void TerminateHandler() {
-    static const char msg[] =
-        "==== TERMINATE (write direto) ====\n";
+    static const char msg[] = "==== TERMINATE (write direto) ====\n";
     WriteRaw(msg, sizeof(msg) - 1);
-
     try {
         std::exception_ptr ep = std::current_exception();
         if (ep) {
-            try {
-                std::rethrow_exception(ep);
-            } catch (const BootStop& b) {
-                WriteStr("  BootStop: ");
-                WriteStr(b.reason.c_str());
-                WriteStr("\n");
-            } catch (const std::exception& e) {
-                WriteStr("  exception: ");
-                WriteStr(e.what());
-                WriteStr("\n");
-            } catch (...) {
-                WriteStr("  (excecao desconhecida)\n");
-            }
+            try { std::rethrow_exception(ep); }
+            catch (const BootStop& b) { WriteStr("  BootStop: "); WriteStr(b.reason.c_str()); WriteStr("\n"); }
+            catch (const std::exception& e) { WriteStr("  exception: "); WriteStr(e.what()); WriteStr("\n"); }
+            catch (...) { WriteStr("  (excecao desconhecida)\n"); }
         }
     } catch (...) {}
-
     WriteStr("==== TERMINATE: chamando abort() ====\n");
     std::abort();
 }
@@ -550,53 +410,30 @@ void NewHandler() {
     std::abort();
 }
 
-// ---- arena ----
-
 bool ReserveArena() {
     void* m = mmap(nullptr, kArenaSize+0x10000, PROT_NONE, MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE, -1, 0);
-    if (m == MAP_FAILED) {
-        Log("==== ERRO ReserveArena: nao consegui reservar 4 GB (errno=%d) ====", errno);
-        return false;
-    }
+    if (m == MAP_FAILED) { Log("==== ERRO ReserveArena ===="); return false; }
     g_base = (uint8_t*)m;
-    Log("Memoria reservada em %p (host), guest base = 0x%llX",
-        m, (unsigned long long)PPC_IMAGE_BASE);
-    Log("kArenaSize=0x%llX kArenaEnd(host)=0x%llX",
-        (unsigned long long)kArenaSize,
-        (unsigned long long)(uintptr_t)(g_base + kArenaSize));
+    Log("Memoria reservada em %p (host), guest base = 0x%llX", m, (unsigned long long)PPC_IMAGE_BASE);
     return true;
 }
 
-bool MapRegions() {
-    if (!Commit(0, kArenaSize, "arena inteira")) return false;
-    return true;
-}
+bool MapRegions() { return Commit(0, kArenaSize, "arena inteira"); }
 
 bool LoadXex(const std::string& path, uint32_t& entry) {
     std::ifstream f(path, std::ios::binary);
-    if (!f.is_open()) {
-        Log("==== ERRO LoadXex: nao achei %s ====", path.c_str());
-        return false;
-    }
+    if (!f.is_open()) { Log("==== ERRO LoadXex: nao achei %s ====", path.c_str()); return false; }
     std::vector<uint8_t> data((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
     Log("default.xex: %zu bytes", data.size());
     Image image = Image::ParseImage(data.data(), data.size());
     Log("base=0x%llX entrada=0x%llX secoes=%llu",
         (unsigned long long)image.base, (unsigned long long)image.entry_point,
         (unsigned long long)image.sections.size());
-    if (image.base != PPC_IMAGE_BASE) {
-        Log("==== ERRO LoadXex: base do XEX (0x%llX) != PPC_IMAGE_BASE (0x%llX) ====",
-            (unsigned long long)image.base, (unsigned long long)PPC_IMAGE_BASE);
-        return false;
-    }
+    if (image.base != PPC_IMAGE_BASE) { Log("==== ERRO LoadXex: base incorreta ===="); return false; }
     size_t copied = 0;
     for (const auto& s : image.sections) {
         if (!s.data || !s.size) continue;
-        if (s.base < PPC_IMAGE_BASE || s.base+s.size > PPC_IMAGE_BASE+PPC_IMAGE_SIZE) {
-            Log("secao IGNORADA: base=0x%llX size=0x%llX (fora da imagem)",
-                (unsigned long long)s.base, (unsigned long long)s.size);
-            continue;
-        }
+        if (s.base < PPC_IMAGE_BASE || s.base+s.size > PPC_IMAGE_BASE+PPC_IMAGE_SIZE) continue;
         memcpy(g_base+s.base, s.data, s.size); copied += s.size;
     }
     Log("Copiados %zu bytes para a memoria do jogo", copied);
@@ -611,43 +448,31 @@ void InitFunctionTable() {
         if (!PPCFuncMappings[i].host) { skipped_null++; continue; }
         if (g >= PPC_CODE_BASE && g < PPC_CODE_BASE+PPC_CODE_SIZE) {
             PPC_LOOKUP_FUNC(g_base, g) = PPCFuncMappings[i].host; mapped++;
-        } else {
-            skipped_guest++;
-        }
+        } else { skipped_guest++; }
     }
-    Log("Tabela de funcoes: %zu entradas mapeadas (skip: %zu sem host, %zu fora de PPC_CODE_BASE..BASE+SIZE)",
+    Log("Tabela de funcoes: %zu entradas mapeadas (skip: %zu sem host, %zu fora)",
         mapped, skipped_null, skipped_guest);
-    Log("kTableStart(guest)=0x%llX kTableSize=0x%llX",
-        (unsigned long long)kTableStart, (unsigned long long)kTableSize);
 }
 
 void RunGuest(PPCFunc* fn, PPCContext& ctx) {
-    {
-        static const char start[] = "=== RunGuest: inicio ===\n";
-        WriteRaw(start, sizeof(start) - 1);
-    }
-
+    { static const char s[] = "=== RunGuest: inicio ===\n"; WriteRaw(s, sizeof(s)-1); }
     try {
         fn(ctx, g_base);
-        static const char end[] = "=== RunGuest: fim normal ===\n";
-        WriteRaw(end, sizeof(end) - 1);
+        static const char s[] = "=== RunGuest: fim normal ===\n"; WriteRaw(s, sizeof(s)-1);
         std::lock_guard<std::mutex> lk(g_stateMutex);
         g_endReason = "a entrada do jogo retornou (normal)"; g_state = 2;
     } catch (const BootStop& s) {
-        static const char ex[] = "=== RunGuest: BootStop capturado ===\n";
-        WriteRaw(ex, sizeof(ex) - 1);
+        static const char ex[] = "=== RunGuest: BootStop capturado ===\n"; WriteRaw(ex, sizeof(ex)-1);
         std::lock_guard<std::mutex> lk(g_stateMutex);
         g_endReason = s.reason; g_state = 2;
     } catch (const std::exception& e) {
-        static const char ex[] = "=== RunGuest: std::exception capturada ===\n";
-        WriteRaw(ex, sizeof(ex) - 1);
+        static const char ex[] = "=== RunGuest: std::exception ===\n"; WriteRaw(ex, sizeof(ex)-1);
         std::lock_guard<std::mutex> lk(g_stateMutex);
-        g_endReason = std::string("==== excecao: ")+e.what()+" ===="; g_state = 3;
+        g_endReason = std::string("excecao: ")+e.what(); g_state = 3;
     } catch (...) {
-        static const char ex[] = "=== RunGuest: excecao desconhecida capturada ===\n";
-        WriteRaw(ex, sizeof(ex) - 1);
+        static const char ex[] = "=== RunGuest: excecao desconhecida ===\n"; WriteRaw(ex, sizeof(ex)-1);
         std::lock_guard<std::mutex> lk(g_stateMutex);
-        g_endReason = "==== excecao desconhecida ===="; g_state = 3;
+        g_endReason = "excecao desconhecida"; g_state = 3;
     }
     g_finished.store(true);
 }
@@ -656,25 +481,21 @@ struct StartArgs { std::string gameDir; std::string logPath; };
 
 void* BootThread(void* raw) {
     std::unique_ptr<StartArgs> args((StartArgs*)raw);
-
-    // v12: O_SYNC + setvbuf + fsync garantem que o log seja persistido
-    // no disco antes do processo morrer (mesmo se abortar).
     g_logFile = fopen(args->logPath.c_str(), "w");
     if (g_logFile) setvbuf(g_logFile, nullptr, _IONBF, 0);
     g_logFd   = open(args->logPath.c_str(), O_WRONLY|O_CREAT|O_TRUNC|O_SYNC, 0644);
 
-    Log("=== BO1 runtime inicial (v12) ===");
+    Log("=== BO1 runtime inicial (v13) ===");
     Log("Pasta: %s", args->gameDir.c_str());
     Log("ppc_config.h: PPC_IMAGE_BASE=0x%llX PPC_IMAGE_SIZE=0x%llX",
         (unsigned long long)PPC_IMAGE_BASE, (unsigned long long)PPC_IMAGE_SIZE);
     Log("ppc_config.h: PPC_CODE_BASE=0x%llX PPC_CODE_SIZE=0x%llX",
         (unsigned long long)PPC_CODE_BASE, (unsigned long long)PPC_CODE_SIZE);
     Log("Constantes runtime: kArenaSize=0x%llX kHeapStart=0x%llX kHeapEnd=0x%llX "
-        "kPhysStart=0x%llX kPhysEnd=0x%llX kImageGlobalsEnd=0x%llX",
+        "kPhysStart=0x%llX kPhysEnd=0x%llX",
         (unsigned long long)kArenaSize,
         (unsigned long long)kHeapStart, (unsigned long long)kHeapEnd,
-        (unsigned long long)kPhysStart, (unsigned long long)kPhysEnd,
-        (unsigned long long)kImageGlobalsEnd);
+        (unsigned long long)kPhysStart, (unsigned long long)kPhysEnd);
 
     std::set_terminate(TerminateHandler);
     std::set_new_handler(NewHandler);
@@ -685,10 +506,9 @@ void* BootThread(void* raw) {
     bool ok = ReserveArena() && MapRegions() && LoadXex(args->gameDir+"/default.xex", entry);
     if (!ok) {
         std::lock_guard<std::mutex> lk(g_stateMutex);
-        g_endReason = "==== falha na preparacao ===="; g_state = 3;
+        g_endReason = "falha na preparacao"; g_state = 3;
         LogRaw("=== Fim: %s ===", g_endReason.c_str());
-        g_finished.store(true);
-        return nullptr;
+        g_finished.store(true); return nullptr;
     }
 
     g_blr_stub_addr = BumpAlloc(g_heap, 0x1000, 0x1000);
@@ -696,8 +516,6 @@ void* BootThread(void* raw) {
         uint32_t blr = __builtin_bswap32(0x4E800020u);
         memcpy(g_base + g_blr_stub_addr, &blr, 4);
         Log("blr stub em 0x%X", g_blr_stub_addr);
-    } else {
-        Log("==== ERRO: nao consegui alocar blr stub ====");
     }
 
     InitFunctionTable();
@@ -705,22 +523,18 @@ void* BootThread(void* raw) {
     if (!fn) {
         Log("==== ERRO: entrada 0x%X sem funcao recompilada ====", entry);
         std::lock_guard<std::mutex> lk(g_stateMutex);
-        g_endReason = "==== entrada sem funcao recompilada ===="; g_state = 3;
-        LogRaw("=== Fim: %s ===", g_endReason.c_str());
-        g_finished.store(true);
-        return nullptr;
+        g_endReason = "entrada sem funcao recompilada"; g_state = 3;
+        g_finished.store(true); return nullptr;
     }
+
     uint32_t stack  = BumpAlloc(g_heap, 8*1024*1024, 0x10000);
     uint32_t pcr    = BumpAlloc(g_heap, 0x1000, 0x1000);
     uint32_t thread = BumpAlloc(g_heap, 0x1000, 0x1000);
     if (!stack||!pcr||!thread) {
-        Log("==== ERRO: sem memoria para a pilha (stack=0x%X pcr=0x%X thread=0x%X) ====",
-            stack, pcr, thread);
+        Log("==== ERRO: sem memoria para a pilha ====");
         std::lock_guard<std::mutex> lk(g_stateMutex);
-        g_endReason = "==== sem memoria para a pilha ===="; g_state = 3;
-        LogRaw("=== Fim: %s ===", g_endReason.c_str());
-        g_finished.store(true);
-        return nullptr;
+        g_endReason = "sem memoria para a pilha"; g_state = 3;
+        g_finished.store(true); return nullptr;
     }
     Put32(g_base, pcr+256, thread);
     g_base[pcr+268] = 0;
@@ -732,13 +546,6 @@ void* BootThread(void* raw) {
 
     Log("Pilha(guest)=0x%X (topo=0x%llX) pcr=0x%X thread=0x%X entrada=0x%X",
         stack, (unsigned long long)ctx.r1.u64, pcr, thread, entry);
-    Log("ctx.r2 (TOC) = 0x%llX  (nao usado pelo _xstart nas primeiras 60 linhas)",
-        (unsigned long long)ctx.r2.u64);
-    Log("ctx.r13 (PCR) = 0x%llX  PCR+256(host)=0x%llX PCR+268(host)=0x%llX",
-        (unsigned long long)ctx.r13.u64,
-        (unsigned long long)(uintptr_t)(g_base + pcr + 256),
-        (unsigned long long)(uintptr_t)(g_base + pcr + 268));
-
     Log("Chamando a entrada do jogo...");
     g_state = 1;
     g_lastCallMs.store(NowMs(), std::memory_order_relaxed);
@@ -753,17 +560,10 @@ void* BootThread(void* raw) {
             uint64_t secs = (now > last) ? (now - last)/1000ull : 0;
             std::string imp;
             { std::lock_guard<std::mutex> lk(g_stateMutex); imp = g_lastImport; }
-            if (secs >= 30) {
-                LogRaw("[TRAVADO] %llu s sem import · chamadas: %llu ultima: '%s'",
-                       (unsigned long long)secs,
-                       (unsigned long long)g_totalCalls.load(),
-                       imp.c_str());
-            } else {
-                LogRaw("[beat] %llu s desde ultimo import · chamadas: %llu ultima: '%s'",
-                       (unsigned long long)secs,
-                       (unsigned long long)g_totalCalls.load(),
-                       imp.c_str());
-            }
+            LogRaw("[beat] %llus · chamadas: %llu · ultima: '%s'",
+                   (unsigned long long)secs,
+                   (unsigned long long)g_totalCalls.load(),
+                   imp.c_str());
         }
     });
     beat.detach();
@@ -773,7 +573,6 @@ void* BootThread(void* raw) {
     std::string reason;
     { std::lock_guard<std::mutex> lk(g_stateMutex); reason=g_endReason; }
     Log("=== Fim: %s ===", reason.c_str());
-    LogRaw("=== Fim (raw): %s ===", reason.c_str());
     Log("Total de chamadas ao kernel: %llu", (unsigned long long)g_totalCalls.load());
     {
         std::lock_guard<std::mutex> lk(g_callsMutex);
@@ -783,6 +582,7 @@ void* BootThread(void* raw) {
         for (size_t i=0;i<items.size()&&i<25;i++)
             Log("  %s x%llu", items[i].first.c_str(), (unsigned long long)items[i].second);
     }
+    DumpLastImports("ultimos imports antes do fim");
     return nullptr;
 }
 
@@ -802,9 +602,7 @@ uint32_t AllocHandle() {
 
 // --- funcoes do kernel ---
 
-extern "C" void bo1_LogRaw(const char* fmt, ...) {
-    (void)fmt;
-}
+extern "C" void bo1_LogRaw(const char* fmt, ...) { (void)fmt; }
 
 void bo1_import_stub(const char* name, PPCContext& ctx, uint8_t* /*base*/) {
     Trace(name, ctx); ctx.r3.u64 = 0;
@@ -844,8 +642,7 @@ PPC_FUNC(__imp__MmAllocatePhysicalMemoryEx){
     Trace("MmAllocatePhysicalMemoryEx",ctx);
     uint32_t al=ctx.r8.u32;
     uint32_t r=BumpAlloc(g_phys,ctx.r4.u32,al?al:0x1000);
-    if (!r) LogRaw("[aviso] MmAllocatePhysicalMemoryEx size=0x%X al=0x%X -> FALHOU (bump cheio)",
-                   ctx.r4.u32, al);
+    if (!r) LogRaw("[aviso] MmAllocatePhysicalMemoryEx FALHOU size=0x%X", ctx.r4.u32);
     ctx.r3.u64=r;
 }
 PPC_FUNC(__imp__MmFreePhysicalMemory)      { Trace("MmFreePhysicalMemory",ctx); }
@@ -909,16 +706,10 @@ PPC_FUNC(__imp__RtlRaiseException) {
     if (er) {
         uint32_t code   = Get32(base, er + 0);
         uint32_t nparam = Get32(base, er + 24);
-        LogRaw("[exception] RtlRaiseException r3=0x%X code=0x%X nparam=%u",
-               er, code, nparam);
+        LogRaw("[exception] RtlRaiseException r3=0x%X code=0x%X nparam=%u", er, code, nparam);
         uint32_t info[4] = {0,0,0,0};
-        for (uint32_t i = 0; i < nparam && i < 4; i++) {
-            info[i] = Get32(base, er + 28 + i*4);
-        }
-        LogRaw("[exception]   info: 0x%X 0x%X 0x%X 0x%X",
-               info[0], info[1], info[2], info[3]);
-    } else {
-        LogRaw("[exception] RtlRaiseException r3=0 (sem ExceptionRecord)");
+        for (uint32_t i = 0; i < nparam && i < 4; i++) info[i] = Get32(base, er + 28 + i*4);
+        LogRaw("[exception]   info: 0x%X 0x%X 0x%X 0x%X", info[0], info[1], info[2], info[3]);
     }
     ctx.r3.u64=0;
 }
@@ -934,22 +725,52 @@ PPC_FUNC(__imp__NtCreateFile) {
         }
     }
     Log("[arquivo] NtCreateFile: %s", path.c_str());
+
+    // Responder sucesso para arquivos de configuracao que o jogo espera
+    bool isCfg = path.find(".cfg") != std::string::npos
+              || path.find(".CFG") != std::string::npos;
+    if (isCfg) {
+        if (ctx.r3.u32) Put32(base, ctx.r3.u32, AllocHandle());
+        ctx.r3.u64 = 0; // STATUS_SUCCESS
+        return;
+    }
+
     ctx.r3.u64=0xC0000034u;
 }
 
-PPC_FUNC(__imp__DbgPrint)             { Trace("DbgPrint",ctx); Log("[DbgPrint] %s",GetCStr(base,ctx.r3.u32).c_str()); ctx.r3.u64=0; }
+PPC_FUNC(__imp__NtReadFile) {
+    Trace("NtReadFile",ctx);
+    // Arquivo vazio: STATUS_END_OF_FILE
+    uint32_t ioStatus = ctx.r5.u32;
+    if (ioStatus) {
+        Put32(base, ioStatus,   0x80000005u); // Status = STATUS_END_OF_FILE
+        Put32(base, ioStatus+4, 0);           // Information = 0 bytes lidos
+    }
+    ctx.r3.u64 = 0x80000005u; // STATUS_END_OF_FILE
+}
+
+PPC_FUNC(__imp__NtClose) {
+    Trace("NtClose",ctx);
+    ctx.r3.u64 = 0;
+}
+
+PPC_FUNC(__imp__DbgPrint) {
+    Trace("DbgPrint",ctx);
+    Log("[DbgPrint] %s", GetCStr(base,ctx.r3.u32).c_str());
+    ctx.r3.u64=0;
+}
 
 PPC_FUNC(__imp__HalReturnToFirmware) {
     Trace("HalReturnToFirmware",ctx);
     static const char msg[] = "=== HalReturnToFirmware chamado ===\n";
     WriteRaw(msg, sizeof(msg) - 1);
-    throw BootStop{"==== o jogo chamou HalReturnToFirmware ===="};
+    throw BootStop{"o jogo chamou HalReturnToFirmware"};
 }
 PPC_FUNC(__imp__KeBugCheck) {
     Trace("KeBugCheck",ctx);
     static const char msg[] = "=== KeBugCheck chamado ===\n";
     WriteRaw(msg, sizeof(msg) - 1);
-    throw BootStop{"==== o jogo chamou KeBugCheck ===="};
+    throw BootStop{"o jogo chamou KeBugCheck"};
 }
 PPC_FUNC(__imp__KeBugCheckEx) {
     Trace("KeBugCheckEx",ctx);
@@ -957,94 +778,62 @@ PPC_FUNC(__imp__KeBugCheckEx) {
     WriteRaw(msg, sizeof(msg) - 1);
     WriteHex("  r3=0x", ctx.r3.u32);
     WriteHex("  r4=0x", ctx.r4.u32);
-    WriteHex("  r5=0x", ctx.r5.u32);
-    WriteHex("  r6=0x", ctx.r6.u32);
-    throw BootStop{"==== o jogo chamou KeBugCheckEx ===="};
+    throw BootStop{"o jogo chamou KeBugCheckEx"};
 }
 
-// --- XAM / XEX / XNET ---
+PPC_FUNC(__imp__XexCheckExecutablePrivilege) { Trace("XexCheckExecutablePrivilege",ctx); ctx.r3.u64=1; }
+PPC_FUNC(__imp__XexLoadImage)   { Trace("XexLoadImage",ctx);   ctx.r3.u64=0xC0000034u; }
+PPC_FUNC(__imp__XexUnloadImage) { Trace("XexUnloadImage",ctx); ctx.r3.u64=0; }
 
-PPC_FUNC(__imp__XexCheckExecutablePrivilege) {
-    Trace("XexCheckExecutablePrivilege",ctx);
-    ctx.r3.u64 = 1;
-}
-PPC_FUNC(__imp__XexLoadImage) {
-    Trace("XexLoadImage",ctx);
-    ctx.r3.u64 = 0xC0000034u;
-}
 PPC_FUNC(__imp__XexGetProcedureAddress) {
     Trace("XexGetProcedureAddress",ctx);
-    if (ctx.r5.u32 != 0) {
-        Put32(base, ctx.r5.u32, g_blr_stub_addr);
-    }
+    if (ctx.r5.u32) Put32(base, ctx.r5.u32, g_blr_stub_addr);
     ctx.r3.u64 = 0xC0000263u;
 }
-PPC_FUNC(__imp__XexUnloadImage) {
-    Trace("XexUnloadImage",ctx);
-    ctx.r3.u64 = 0;
-}
+
 PPC_FUNC(__imp__RtlNtStatusToDosError) {
     Trace("RtlNtStatusToDosError",ctx);
     uint32_t st = ctx.r3.u32;
     uint32_t dos = 87;
-    if (st == 0xC0000034u) dos = 2;
+    if (st == 0) dos = 0;
+    else if (st == 0xC0000034u) dos = 2;
     else if (st == 0xC0000263u) dos = 2;
-    else if (st == 0xC000007Fu) dos = 2;
     else if (st == 0xC0000001u) dos = 1;
-    else if (st == 0) dos = 0;
+    else if (st == 0x80000005u) dos = 38; // ERROR_HANDLE_EOF
     ctx.r3.u64 = dos;
 }
 
-PPC_FUNC(__imp__XamGetSystemVersion) {
-    Trace("XamGetSystemVersion",ctx);
-    ctx.r3.u64 = 0x020044C70000ull;
-}
-
-PPC_FUNC(__imp__XamLoaderGetLaunchData) {
-    Trace("XamLoaderGetLaunchData",ctx);
-    ctx.r3.u64 = 0;
-}
-PPC_FUNC(__imp__XamLoaderSetLaunchData) {
-    Trace("XamLoaderSetLaunchData",ctx);
-    ctx.r3.u64 = 0;
-}
-PPC_FUNC(__imp__XamLoaderLaunchTitle) {
-    Trace("XamLoaderLaunchTitle",ctx);
-    LogRaw("[XamLoader] LaunchTitle chamado (r3=0x%X r4=0x%X) — retornando sucesso sem efeito real",
-           ctx.r3.u32, ctx.r4.u32);
-    ctx.r3.u64 = 0;
-}
+PPC_FUNC(__imp__XamGetSystemVersion) { Trace("XamGetSystemVersion",ctx); ctx.r3.u64=0x020044C70000ull; }
+PPC_FUNC(__imp__XamLoaderGetLaunchData) { Trace("XamLoaderGetLaunchData",ctx); ctx.r3.u64=0; }
+PPC_FUNC(__imp__XamLoaderSetLaunchData) { Trace("XamLoaderSetLaunchData",ctx); ctx.r3.u64=0; }
+PPC_FUNC(__imp__XamLoaderLaunchTitle)   { Trace("XamLoaderLaunchTitle",ctx);   ctx.r3.u64=0; }
 
 PPC_FUNC(__imp__XGetVideoMode) {
     Trace("XGetVideoMode",ctx);
     uint32_t p = ctx.r3.u32;
     if (p) {
-        Put32(base, p+0x00, 1280);
-        Put32(base, p+0x04, 720);
-        Put32(base, p+0x08, 60);
-        Put32(base, p+0x0C, 0x1);
-        Put32(base, p+0x10, 0);
-        Put32(base, p+0x14, 0);
+        Put32(base, p+0x00, 1280); Put32(base, p+0x04, 720);
+        Put32(base, p+0x08, 60);   Put32(base, p+0x0C, 0x1);
+        Put32(base, p+0x10, 0);    Put32(base, p+0x14, 0);
     }
     ctx.r3.u64 = 1;
 }
 
-PPC_FUNC(__imp__XMsgInProcessCall) {
-    Trace("XMsgInProcessCall",ctx);
-    ctx.r3.u64 = 0;
-}
+PPC_FUNC(__imp__XMsgInProcessCall) { Trace("XMsgInProcessCall",ctx); ctx.r3.u64=0; }
 PPC_FUNC(__imp__XamAlloc) {
     Trace("XamAlloc",ctx);
-    uint32_t size = ctx.r4.u32;
-    ctx.r3.u64 = BumpAlloc(g_heap, size, 0x1000);
+    ctx.r3.u64 = BumpAlloc(g_heap, ctx.r4.u32, 0x1000);
 }
-PPC_FUNC(__imp__XamFree) {
-    Trace("XamFree",ctx);
-    ctx.r3.u64 = 0;
-}
+PPC_FUNC(__imp__XamFree) { Trace("XamFree",ctx); ctx.r3.u64=0; }
 
-PPC_FUNC(__imp__NetDll_XNetStartup)  { Trace("NetDll_XNetStartup",ctx);  ctx.r3.u64=0; }
-PPC_FUNC(__imp__NetDll_WSAStartup)   { Trace("NetDll_WSAStartup",ctx);   ctx.r3.u64=0; }
+PPC_FUNC(__imp__NetDll_XNetStartup) { Trace("NetDll_XNetStartup",ctx); ctx.r3.u64=0; }
+PPC_FUNC(__imp__NetDll_WSAStartup)  { Trace("NetDll_WSAStartup",ctx);  ctx.r3.u64=0; }
+
+PPC_FUNC(__imp__ObReferenceObjectByHandle) { Trace("ObReferenceObjectByHandle",ctx); ctx.r3.u64=0; }
+PPC_FUNC(__imp__ObDereferenceObject)       { Trace("ObDereferenceObject",ctx); }
+PPC_FUNC(__imp__NtResumeThread)            { Trace("NtResumeThread",ctx); ctx.r3.u64=0; }
+PPC_FUNC(__imp__MmQueryStatistics)         { Trace("MmQueryStatistics",ctx); ctx.r3.u64=0; }
+PPC_FUNC(__imp__XexGetModuleHandle)        { Trace("XexGetModuleHandle",ctx); ctx.r3.u64=0; }
 
 // --- JNI ---
 
@@ -1063,10 +852,10 @@ Java_com_bo1recomp_NativeRuntime_nativeStart(JNIEnv* env, jclass, jstring gameDi
     pthread_t t;
     if (pthread_create(&t, &attr, BootThread, args)!=0) {
         delete args; g_state=3;
-        return env->NewStringUTF("==== Nao consegui criar a thread do runtime ====");
+        return env->NewStringUTF("Nao consegui criar a thread do runtime.");
     }
     pthread_detach(t); pthread_attr_destroy(&attr);
-    return env->NewStringUTF("Runtime iniciado (v12). Acompanhe o log abaixo.");
+    return env->NewStringUTF("Runtime iniciado (v13). Acompanhe o log abaixo.");
 }
 
 extern "C" JNIEXPORT jstring JNICALL
