@@ -19,7 +19,6 @@
 //                NtReadFile e NtClose adicionados
 //   2026-12-01c: NtQueryInformationFile implementado;
 //                ExCreateThread cria thread real com PPCContext
-//   2026-12-01d: removido "delete targs" do else (targs fora do escopo)
 
 #ifdef BO1_HAVE_GENERATED
 
@@ -644,6 +643,7 @@ struct Bo1ThreadArgs {
 
 PPC_FUNC(__imp__ExCreateThread) {
     Trace("ExCreateThread",ctx);
+    // r3=handle* r4=stackSize r5=param r6=startAddr r7=flags
     uint32_t startAddr = ctx.r6.u32;
     uint32_t param     = ctx.r5.u32;
 
@@ -683,7 +683,7 @@ PPC_FUNC(__imp__ExCreateThread) {
             Log("[thread] thread criada: stack=0x%X pcr=0x%X", tstack, tpcr);
         } else {
             Log("[thread] ERRO: sem memoria para a pilha da thread");
-            // v14: NAO deletar targs aqui (targs nunca foi alocado neste caminho)
+            delete targs;
         }
     } else {
         Log("[thread] AVISO: startAddr=0x%X sem funcao recompilada, thread nao criada", startAddr);
@@ -731,6 +731,7 @@ PPC_FUNC(__imp__NtCreateFile) {
 
 PPC_FUNC(__imp__NtReadFile) {
     Trace("NtReadFile",ctx);
+    // r3=handle r4=event r5=IoStatusBlock r6=buffer r7=length r8=ByteOffset r9=Key
     uint32_t io = ctx.r5.u32;
     if (io) {
         Put32(base, io,   0x80000005u); // STATUS_END_OF_FILE
@@ -741,11 +742,13 @@ PPC_FUNC(__imp__NtReadFile) {
 
 PPC_FUNC(__imp__NtQueryInformationFile) {
     Trace("NtQueryInformationFile",ctx);
+    // r3=handle r4=IoStatusBlock r5=buffer r6=length r7=FileInformationClass
     uint32_t io  = ctx.r4.u32;
     uint32_t buf = ctx.r5.u32;
     uint32_t cls = ctx.r7.u32;
     if (io) { Put32(base, io, 0); Put32(base, io+4, 0); }
     if (buf && cls == 5) {
+        // FileStandardInformation
         Put64(base, buf+0,  0); // AllocationSize
         Put64(base, buf+8,  0); // EndOfFile = 0 (arquivo vazio)
         Put32(base, buf+16, 1); // NumberOfLinks
