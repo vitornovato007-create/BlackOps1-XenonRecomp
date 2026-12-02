@@ -2,23 +2,10 @@
 // So existe quando o C++ recompilado esta presente (BO1_HAVE_GENERATED).
 //
 // Historico de correcoes:
-//   2026-11-08a: si_addr -> fault_addr
-//   2026-11-08b: MapRegions cobre arena inteira
-//   2026-11-08c: 6 sinais, LogRaw, beat, kPhysEnd 640MB, imports
-//   2026-11-08d: set_terminate, beat.detach()
-//   2026-11-08e: removido set_unexpected
-//   2026-11-08f: bo1_LogRaw exportada, ring buffer, set_new_handler
-//   2026-11-08g: _Unwind_Backtrace
-//   2026-11-08h: stub blr, XexGetProcedureAddress
-//   2026-11-08i: bo1_LogRaw no-op
-//   2026-11-09: SegvHandler sem vsnprintf
-//   2026-11-10: SegvHandler sem siglongjmp
-//   2026-11-11: logs de diagnostico via write(2)
-//   2026-12-01: O_SYNC + fsync + setvbuf + -D_FORTIFY_SOURCE=0
-//   2026-12-01b: NtCreateFile retorna sucesso para .cfg;
-//                NtReadFile e NtClose adicionados
-//   2026-12-01c: NtQueryInformationFile implementado;
-//                ExCreateThread cria thread real com PPCContext
+//   v08a-v14: (ver relatorios anteriores)
+//   v15: bug delete targs no else removido; O_TRUNC→O_APPEND no g_logFd;
+//        ExCreateThread loga os primeiros 32 bytes de param para identificar
+//        o startAddr_real que o bootstrap espera em r3.
 
 #ifdef BO1_HAVE_GENERATED
 
@@ -150,7 +137,7 @@ void LogRaw(const char* fmt, ...) {
 inline void WriteRaw(const char* s, size_t n) {
     if (g_logFd >= 0 && n > 0) {
         ssize_t ignored = write(g_logFd, s, n); (void)ignored;
-        fsync(g_logFd);
+        // sem fsync aqui: O_SYNC ja garante persistencia sem latencia extra
     }
 }
 
@@ -354,8 +341,7 @@ void InstallSignalHandler() {
 }
 
 void TerminateHandler() {
-    static const char msg[] = "==== TERMINATE ====\n";
-    WriteRaw(msg, sizeof(msg)-1);
+    static const char msg[] = "==== TERMINATE ====\n"; WriteRaw(msg, sizeof(msg)-1);
     try {
         std::exception_ptr ep = std::current_exception();
         if (ep) {
@@ -369,8 +355,7 @@ void TerminateHandler() {
 }
 
 void NewHandler() {
-    static const char msg[] = "==== NEW HANDLER ====\n";
-    WriteRaw(msg, sizeof(msg)-1); std::abort();
+    static const char msg[] = "==== NEW HANDLER ====\n"; WriteRaw(msg, sizeof(msg)-1); std::abort();
 }
 
 bool ReserveArena() {
@@ -443,11 +428,14 @@ struct StartArgs { std::string gameDir; std::string logPath; };
 
 void* BootThread(void* raw) {
     std::unique_ptr<StartArgs> args((StartArgs*)raw);
+
+    // fopen com "w" trunaca o arquivo. O open com O_APPEND NAO trunca,
+    // so adiciona ao final — preservando o que o fopen escreveu.
     g_logFile = fopen(args->logPath.c_str(), "w");
     if (g_logFile) setvbuf(g_logFile, nullptr, _IONBF, 0);
-    g_logFd = open(args->logPath.c_str(), O_WRONLY|O_CREAT|O_TRUNC|O_SYNC, 0644);
+    g_logFd = open(args->logPath.c_str(), O_WRONLY|O_CREAT|O_APPEND|O_SYNC, 0644);
 
-    Log("=== BO1 runtime inicial (v14) ===");
+    Log("=== BO1 runtime inicial (v15) ===");
     Log("Pasta: %s", args->gameDir.c_str());
     Log("PPC_IMAGE_BASE=0x%llX PPC_CODE_BASE=0x%llX",
         (unsigned long long)PPC_IMAGE_BASE, (unsigned long long)PPC_CODE_BASE);
@@ -633,7 +621,12 @@ PPC_FUNC(__imp__KeResetEvent)            { Trace("KeResetEvent",ctx);           
 PPC_FUNC(__imp__KeWaitForSingleObject)   { Trace("KeWaitForSingleObject",ctx);   ctx.r3.u64=0; }
 PPC_FUNC(__imp__NtWaitForSingleObjectEx) { Trace("NtWaitForSingleObjectEx",ctx); ctx.r3.u64=0; }
 
-// ExCreateThread: cria uma thread nativa que executa o codigo recompilado
+// ExCreateThread: cria uma thread nativa que executa o codigo recompilado.
+// O bootstrap do BO1 (sub_824E5FF8) espera receber:
+//   r3 = startAddr_real (a funcao que a thread deve executar)
+//   r4 = param_real (o argumento da thread)
+// Para descobrir onde startAddr_real fica na estrutura apontada por param,
+// esta versao loga os primeiros 32 bytes de param antes de criar a thread.
 struct Bo1ThreadArgs {
     PPCFunc*  fn;
     uint32_t  param;
@@ -653,6 +646,14 @@ PPC_FUNC(__imp__ExCreateThread) {
 
     Log("[thread] ExCreateThread startAddr=0x%X fn=%p param=0x%X",
         startAddr, (void*)fn, param);
+
+    // Loga os primeiros 32 bytes de param para identificar o startAddr_real
+    if (param >= PPC_IMAGE_BASE && param < PPC_IMAGE_BASE + PPC_IMAGE_SIZE) {
+        Log("[thread] param struct (8 words):");
+        for (int i = 0; i < 8; i++) {
+            Log("[thread]   [%d] 0x%08X", i*4, Get32(base, param + i*4));
+        }
+    }
 
     uint32_t handle = AllocHandle();
     if (ctx.r3.u32) Put32(base, ctx.r3.u32, handle);
@@ -683,13 +684,13 @@ PPC_FUNC(__imp__ExCreateThread) {
             Log("[thread] thread criada: stack=0x%X pcr=0x%X", tstack, tpcr);
         } else {
             Log("[thread] ERRO: sem memoria para a pilha da thread");
-            delete targs;
+            // targs nunca foi alocado neste caminho
         }
     } else {
-        Log("[thread] AVISO: startAddr=0x%X sem funcao recompilada, thread nao criada", startAddr);
+        Log("[thread] AVISO: startAddr=0x%X sem funcao recompilada", startAddr);
     }
 
-    ctx.r3.u64 = 0; // STATUS_SUCCESS
+    ctx.r3.u64 = 0;
 }
 
 PPC_FUNC(__imp__KeSetAffinityThread)    { Trace("KeSetAffinityThread",ctx);    ctx.r3.u64=0; }
@@ -731,29 +732,23 @@ PPC_FUNC(__imp__NtCreateFile) {
 
 PPC_FUNC(__imp__NtReadFile) {
     Trace("NtReadFile",ctx);
-    // r3=handle r4=event r5=IoStatusBlock r6=buffer r7=length r8=ByteOffset r9=Key
     uint32_t io = ctx.r5.u32;
-    if (io) {
-        Put32(base, io,   0x80000005u); // STATUS_END_OF_FILE
-        Put32(base, io+4, 0);
-    }
+    if (io) { Put32(base, io, 0x80000005u); Put32(base, io+4, 0); }
     ctx.r3.u64 = 0x80000005u;
 }
 
 PPC_FUNC(__imp__NtQueryInformationFile) {
     Trace("NtQueryInformationFile",ctx);
-    // r3=handle r4=IoStatusBlock r5=buffer r6=length r7=FileInformationClass
     uint32_t io  = ctx.r4.u32;
     uint32_t buf = ctx.r5.u32;
     uint32_t cls = ctx.r7.u32;
     if (io) { Put32(base, io, 0); Put32(base, io+4, 0); }
     if (buf && cls == 5) {
-        // FileStandardInformation
-        Put64(base, buf+0,  0); // AllocationSize
-        Put64(base, buf+8,  0); // EndOfFile = 0 (arquivo vazio)
-        Put32(base, buf+16, 1); // NumberOfLinks
-        Put32(base, buf+20, 0); // DeletePending
-        Put32(base, buf+24, 0); // Directory
+        Put64(base, buf+0,  0);
+        Put64(base, buf+8,  0);
+        Put32(base, buf+16, 1);
+        Put32(base, buf+20, 0);
+        Put32(base, buf+24, 0);
     }
     ctx.r3.u64 = 0;
 }
@@ -852,7 +847,7 @@ Java_com_bo1recomp_NativeRuntime_nativeStart(JNIEnv* env, jclass, jstring gameDi
         return env->NewStringUTF("Nao consegui criar a thread do runtime.");
     }
     pthread_detach(t); pthread_attr_destroy(&attr);
-    return env->NewStringUTF("Runtime iniciado (v14). Acompanhe o log abaixo.");
+    return env->NewStringUTF("Runtime iniciado (v15). Acompanhe o log abaixo.");
 }
 
 extern "C" JNIEXPORT jstring JNICALL
