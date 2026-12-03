@@ -3,9 +3,14 @@
 //
 // Historico de correcoes:
 //   v08a-v14: (ver relatorios anteriores)
-//   v15: bug delete targs no else removido; O_TRUNC→O_APPEND no g_logFd;
+//   v15: bug delete targs no else removido; O_TRUNC->O_APPEND no g_logFd;
 //        ExCreateThread loga os primeiros 32 bytes de param para identificar
 //        o startAddr_real que o bootstrap espera em r3.
+//   v16: ExCreateThread agora cria a thread SUSPENSA (espera NtResumeThread
+//        ser chamado). Isso resolve o bug do param zerado: o jogo preenche
+//        a estrutura em param DEPOIS de chamar ExCreateThread, e so entao
+//        chama NtResumeThread. Usa std::shared_ptr<std::atomic<bool>> para
+//        evitar use-after-free entre a thread e NtResumeThread.
 
 #ifdef BO1_HAVE_GENERATED
 
@@ -435,7 +440,7 @@ void* BootThread(void* raw) {
     if (g_logFile) setvbuf(g_logFile, nullptr, _IONBF, 0);
     g_logFd = open(args->logPath.c_str(), O_WRONLY|O_CREAT|O_APPEND|O_SYNC, 0644);
 
-    Log("=== BO1 runtime inicial (v15) ===");
+    Log("=== BO1 runtime inicial (v16) ===");
     Log("Pasta: %s", args->gameDir.c_str());
     Log("PPC_IMAGE_BASE=0x%llX PPC_CODE_BASE=0x%llX",
         (unsigned long long)PPC_IMAGE_BASE, (unsigned long long)PPC_CODE_BASE);
@@ -535,6 +540,13 @@ uint32_t AllocHandle() {
     std::lock_guard<std::mutex> lk(g_tlsMutex); uint32_t h = g_nextHandle; g_nextHandle += 4; return h;
 }
 
+// ---- Mapa de threads suspensas ----
+// Usado pelo ExCreateThread (cria a thread suspensa) e pelo NtResumeThread
+// (libera a thread). shared_ptr garante que o flag so e destruido quando
+// ninguem mais o usa (nem a thread, nem o NtResumeThread).
+std::mutex g_threadsMutex;
+std::unordered_map<uint32_t, std::shared_ptr<std::atomic<bool>>> g_suspendedThreads;
+
 } // namespace
 
 // ---- funcoes do kernel ----
@@ -621,12 +633,10 @@ PPC_FUNC(__imp__KeResetEvent)            { Trace("KeResetEvent",ctx);           
 PPC_FUNC(__imp__KeWaitForSingleObject)   { Trace("KeWaitForSingleObject",ctx);   ctx.r3.u64=0; }
 PPC_FUNC(__imp__NtWaitForSingleObjectEx) { Trace("NtWaitForSingleObjectEx",ctx); ctx.r3.u64=0; }
 
-// ExCreateThread: cria uma thread nativa que executa o codigo recompilado.
-// O bootstrap do BO1 (sub_824E5FF8) espera receber:
-//   r3 = startAddr_real (a funcao que a thread deve executar)
-//   r4 = param_real (o argumento da thread)
-// Para descobrir onde startAddr_real fica na estrutura apontada por param,
-// esta versao loga os primeiros 32 bytes de param antes de criar a thread.
+// ExCreateThread: cria uma thread NATIVA SUSPENSA que executa o codigo
+// recompilado. A thread so comeca a executar quando NtResumeThread for
+// chamado com o handle correspondente. Isso e necessario porque o jogo
+// preenche a estrutura em param DEPOIS de chamar ExCreateThread.
 struct Bo1ThreadArgs {
     PPCFunc*  fn;
     uint32_t  param;
@@ -647,14 +657,6 @@ PPC_FUNC(__imp__ExCreateThread) {
     Log("[thread] ExCreateThread startAddr=0x%X fn=%p param=0x%X",
         startAddr, (void*)fn, param);
 
-    // Loga os primeiros 32 bytes de param para identificar o startAddr_real
-    if (param >= PPC_IMAGE_BASE && param < PPC_IMAGE_BASE + PPC_IMAGE_SIZE) {
-        Log("[thread] param struct (8 words):");
-        for (int i = 0; i < 8; i++) {
-            Log("[thread]   [%d] 0x%08X", i*4, Get32(base, param + i*4));
-        }
-    }
-
     uint32_t handle = AllocHandle();
     if (ctx.r3.u32) Put32(base, ctx.r3.u32, handle);
 
@@ -667,9 +669,22 @@ PPC_FUNC(__imp__ExCreateThread) {
             Put32(g_base, tpcr+256, tobj);
             g_base[tpcr+268] = 0;
 
+            // Cria o flag de suspensao (shared_ptr: thread e NtResumeThread
+            // compartilham a posse; o ultimo a sair deleta).
+            auto suspended = std::make_shared<std::atomic<bool>>(true);
+
+            {
+                std::lock_guard<std::mutex> lk(g_threadsMutex);
+                g_suspendedThreads[handle] = suspended;
+            }
+
             auto* targs = new Bo1ThreadArgs{fn, param, tstack, tpcr};
 
-            std::thread([targs]() {
+            std::thread([targs, suspended]() {
+                // Espera o NtResumeThread liberar (suspended = false).
+                while (suspended->load(std::memory_order_acquire))
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+
                 PPCContext tctx{};
                 tctx.fpscr.loadFromHost();
                 tctx.r1.u64  = targs->tstack + 2*1024*1024 - 0x1000;
@@ -679,9 +694,11 @@ PPC_FUNC(__imp__ExCreateThread) {
                 catch (const BootStop&) {}
                 catch (...) {}
                 delete targs;
+                // O shared_ptr cuida do suspended.
             }).detach();
 
-            Log("[thread] thread criada: stack=0x%X pcr=0x%X", tstack, tpcr);
+            Log("[thread] thread criada suspensa: handle=0x%X stack=0x%X pcr=0x%X",
+                handle, tstack, tpcr);
         } else {
             Log("[thread] ERRO: sem memoria para a pilha da thread");
             // targs nunca foi alocado neste caminho
@@ -824,8 +841,30 @@ PPC_FUNC(__imp__NetDll_WSAStartup)  { Trace("NetDll_WSAStartup",ctx);  ctx.r3.u6
 
 PPC_FUNC(__imp__ObReferenceObjectByHandle) { Trace("ObReferenceObjectByHandle",ctx); ctx.r3.u64=0; }
 PPC_FUNC(__imp__ObDereferenceObject)       { Trace("ObDereferenceObject",ctx); }
-PPC_FUNC(__imp__NtResumeThread)            { Trace("NtResumeThread",ctx); ctx.r3.u64=0; }
 PPC_FUNC(__imp__MmQueryStatistics)         { Trace("MmQueryStatistics",ctx); ctx.r3.u64=0; }
+
+// NtResumeThread: libera a thread suspensa criada pelo ExCreateThread.
+// O handle e o que o jogo recebeu em *r3 do ExCreateThread.
+PPC_FUNC(__imp__NtResumeThread) {
+    Trace("NtResumeThread",ctx);
+    uint32_t handle = ctx.r3.u32;
+    std::shared_ptr<std::atomic<bool>> flag;
+    {
+        std::lock_guard<std::mutex> lk(g_threadsMutex);
+        auto it = g_suspendedThreads.find(handle);
+        if (it != g_suspendedThreads.end()) {
+            flag = it->second;
+            g_suspendedThreads.erase(it);
+        }
+    }
+    if (flag) {
+        flag->store(false, std::memory_order_release);
+        Log("[thread] NtResumeThread: handle=0x%X desbloqueado", handle);
+    } else {
+        Log("[thread] NtResumeThread: handle=0x%X nao encontrado (ignorado)", handle);
+    }
+    ctx.r3.u64 = 0;
+}
 
 // --- JNI ---
 
@@ -847,7 +886,7 @@ Java_com_bo1recomp_NativeRuntime_nativeStart(JNIEnv* env, jclass, jstring gameDi
         return env->NewStringUTF("Nao consegui criar a thread do runtime.");
     }
     pthread_detach(t); pthread_attr_destroy(&attr);
-    return env->NewStringUTF("Runtime iniciado (v15). Acompanhe o log abaixo.");
+    return env->NewStringUTF("Runtime iniciado (v16). Acompanhe o log abaixo.");
 }
 
 extern "C" JNIEXPORT jstring JNICALL
